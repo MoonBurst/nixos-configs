@@ -1,8 +1,11 @@
+# --- matrix.nix ---
 { config, pkgs, lib, ... }:
 
 let
-  registrationPath = config.sops.templates."discord-registration.yaml".path;
+  registrationPath = "/run/discord-registration.yaml";
+  bridgeConfigPath = "/var/lib/mautrix-discord/bridge-config.yaml";
   puppetSecretPath = config.sops.secrets.matrix_double_puppet_secret.path;
+  discordEnvPath = config.sops.templates."discord-env".path;
 
   element-web-config = pkgs.writeTextDir "config.json" (builtins.toJSON {
     default_server_config = {
@@ -19,41 +22,92 @@ in
   nixpkgs.config.permittedInsecurePackages = [ "olm-3.2.16" ];
 
   sops.secrets = {
-    "cloudflare_token" = { };
-    "moonburst_password" = { neededForUsers = true; };
-    "matrix_macaroon_secret" = { owner = lib.mkForce "continuwuity"; };
-    "matrix_registration_secret" = { owner = lib.mkForce "continuwuity"; };
-    "discord_bot_token" = { owner = lib.mkForce "mautrix-discord"; };
-    "matrix_as_token" = { };
-    "matrix_hs_token" = { };
-    "matrix_double_puppet_secret" = { owner = lib.mkForce "continuwuity"; };
+    "matrix_as_token" = { owner = "mautrix-discord"; };
+    "matrix_hs_token" = { owner = "mautrix-discord"; };
+    "discord_bot_token" = { owner = "mautrix-discord"; };
+    "matrix_macaroon_secret" = { owner = "continuwuity"; };
+    "matrix_registration_secret" = { owner = "continuwuity"; };
+    "matrix_double_puppet_secret" = { owner = "continuwuity"; };
+    "cloudflare_token" = { owner = "continuwuity"; };
+  };
+
+  sops.templates."mautrix-discord-config" = {
+    path = bridgeConfigPath;
+    owner = "mautrix-discord";
+    content = ''
+      homeserver:
+        address: http://127.0.0.1:6167
+        domain: moonburst.net
+        verify_ssl: false
+      appservice:
+        address: http://127.0.0.1:29334
+        port: 29334
+        database:
+          type: postgres
+          uri: postgres:///mautrix-discord?host=/run/postgresql
+        id: discord-bridge
+        as_token: ${config.sops.placeholder.matrix_as_token}
+        hs_token: ${config.sops.placeholder.matrix_hs_token}
+        bot:
+          username: discordbot
+          displayname: Discord Bridge
+      bridge:
+        username_template: "discord_{{.}}"
+        displayname_template: "{{.DisplayName}}"
+        sync_with_custom_puppets: true
+        get_embeds: true
+        media_h_f_v: true
+        disable_discord_reply_mention: false
+        private_chat_portal_meta: true
+        double_puppet_server_map:
+          "moonburst.net": "http://127.0.0.1:6167"
+        login_shared_secret_file:
+          "moonburst.net": ${puppetSecretPath}
+        permissions:
+          "moonburst.net": "user"
+          "@moonburst:moonburst.net": "admin"
+      logging:
+        print_level: debug
+    '';
+  };
+
+  sops.templates."discord-env" = {
+    owner = "mautrix-discord";
+    content = "MAUTRIX_DISCORD_DISCORD_TOKEN=${config.sops.placeholder.discord_bot_token}";
   };
 
   sops.templates."discord-registration.yaml" = {
+    path = registrationPath;
+    owner = "continuwuity";
     content = ''
       id: discord-bridge
       as_token: ${config.sops.placeholder.matrix_as_token}
       hs_token: ${config.sops.placeholder.matrix_hs_token}
       namespaces:
-        users: [{ exclusive: true, regex: "@discord_.*:moonburst.net" }]
+        users:
+          - exclusive: true
+            regex: "@discord_.*:moonburst.net"
+          - exclusive: true
+            regex: "@discordbot:moonburst.net"
         aliases: [{ exclusive: true, regex: "#discord_.*:moonburst.net" }]
       url: "http://127.0.0.1:29334"
       sender_localpart: discordbot
       rate_limited: false
     '';
-    owner = "continuwuity";
   };
 
   services.matrix-continuwuity = {
     enable = true;
-    settings.global = {
-      server_name = "moonburst.net";
-      port = [ 6167 ];
-      address = [ "127.0.0.1" ];
-      allow_registration = false;
-      appservice_files = [ "${registrationPath}" ];
-      registration_token_file = config.sops.secrets.matrix_registration_secret.path;
-      login_shared_secret_file = puppetSecretPath;
+    settings = {
+      global = {
+        server_name = "moonburst.net";
+        port = [ 6167 ];
+        address = [ "127.0.0.1" ];
+        allow_registration = false;
+        registration_token_file = config.sops.secrets.matrix_registration_secret.path;
+        login_shared_secret_file = puppetSecretPath;
+      };
+      appservice.config_files = [ registrationPath ];
     };
   };
 
@@ -67,58 +121,20 @@ in
   services.mautrix-discord = {
     enable = true;
     registerToSynapse = false;
-    environmentFile = config.sops.secrets.discord_bot_token.path;
+    environmentFile = discordEnvPath;
     settings = {
-      homeserver = {
-        address = "http://127.0.0.1:6167";
-        domain = "moonburst.net";
-      };
-      appservice = {
-        id = "discord-bridge";
-        address = "http://127.0.0.1:29334";
-        port = 29334;
-        database = {
-          type = "postgres";
-          uri = "postgres:///mautrix-discord?host=/run/postgresql";
-        };
-        bot = {
-          username = "discordbot";
-          displayname = "Discord Bridge";
-          avatar = "mxc://moonburst.net/jYh24wk9b4PV2tuCG66l4tMJoumb0tZj";
-        };
-      };
-      bridge = {
-        username_template = "discord_{{.}}";
-        # FIX: Pulls proper casing from Discord
-        displayname_template = "\${displayname}";
-
-        # AUTO-OPEN DMs (ONLY NEW ONES)
-        invitation_strategy = "join";
-        # Set to 0 to prevent grabbing all old DMs on startup
-        startup_private_channel_create_limit = 0;
-
-        # PROFILE SYNC: Fixes the generic icon and lowercase name
-        sync_with_custom_puppets = true;
-        sync_direct_chat_list = false; # Set to false to prevent grabbing old DMs
-        update_direct_chat_metadata = true;
-        double_puppet_allow_discovery = true;
-
-        double_puppet_server_map = {
-          "moonburst.net" = "http://127.0.0.1:6167";
-        };
-        login_shared_secret_file = {
-          "moonburst.net" = puppetSecretPath;
-        };
-
-        permissions = {
-          "moonburst.net" = "user";
-          "@moonburst:moonburst.net" = "admin";
-        };
-      };
+      homeserver = { address = "http://127.0.0.1:6167"; domain = "moonburst.net"; };
+      appservice.database.type = "postgres";
     };
   };
 
-  systemd.services.mautrix-discord.serviceConfig.SupplementaryGroups = [ "continuwuity" ];
+  systemd.services.mautrix-discord = {
+    after = [ "postgresql.service" ];
+    serviceConfig = {
+      ExecStart = lib.mkForce "${pkgs.mautrix-discord}/bin/mautrix-discord --config=${bridgeConfigPath}";
+      SupplementaryGroups = [ "continuwuity" "postgres" ];
+    };
+  };
 
   services.postgresql = {
     enable = true;
@@ -149,15 +165,9 @@ in
             ]
           }';
         '';
-        "/_matrix" = {
-          proxyPass = "http://127.0.0.1:6167";
-          proxyWebsockets = true;
-        };
+        "/_matrix" = { proxyPass = "http://127.0.0.1:6167"; proxyWebsockets = true; };
         "= /config.json".alias = "${element-web-config}/config.json";
-        "/" = {
-          root = pkgs.element-web;
-          index = "index.html";
-        };
+        "/" = { root = pkgs.element-web; index = "index.html"; };
       };
     };
   };
