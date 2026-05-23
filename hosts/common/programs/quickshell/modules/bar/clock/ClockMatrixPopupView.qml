@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls 2
 import Quickshell
-import Theme
 
 Rectangle {
     width: 760

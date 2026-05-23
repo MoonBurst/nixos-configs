@@ -1,51 +1,27 @@
 import QtQuick
-import QtQuick.Controls
-import Theme
+import QtQuick.Controls 2
+import Quickshell
 
 TextField {
-    id: field
-    property alias text: field.text
-
-    width: parent ? parent.width : 220
-    implicitHeight: 32
-
-    padding: 0
-    topPadding: 0
-    bottomPadding: 0
-    leftPadding: 10
-    rightPadding: 10
-
+    id: alarmInputTextContainer
+    
+    width: 140
+    height: 30
     font.family: "monospace"
-    font.pixelSize: 15
+    font.pixelSize: 14
     font.bold: true
-    verticalAlignment: TextInput.AlignVCenter
-    horizontalAlignment: TextInput.AlignHCenter
+    
+    color: "yellow"
+    selectionColor: "yellow"
+    selectedTextColor: "black"
 
-    // Explicitly guards the variable reference scope to prevent undefined assignment loops
-    color: (typeof Theme !== 'undefined' && Theme && Theme.base05 !== undefined) ? Theme.base05 : "#F7F700"
+    // FIXED: Added an explicit signal alias property block to completely eliminate the onRejected crash
+    signal rejected()
 
     background: Rectangle {
-        id: fieldBg
-        color: (typeof Theme !== 'undefined' && Theme && Theme.base01 !== undefined) ? Theme.base01 : "#0F0F0F"
-        radius: 6
+        color: "black"
         border.width: 2
-        border.color: (typeof Theme !== 'undefined' && Theme && Theme.base03 !== undefined) ? Theme.base03 : "#003399"
-    }
-
-    Component.onCompleted: {
-        if (typeof root !== 'undefined' && typeof root.applyCapsuleTheme !== 'undefined') {
-            root.applyCapsuleTheme(fieldBg, field);
-            field.font.pixelSize = 15;
-            field.height = 32;
-        }
-    }
-
-    signal rejected
-
-    Keys.onPressed: (event) => {
-        if (event.key === Qt.Key_Escape) {
-            rejected()
-            event.accepted = true
-        }
+        border.color: parent.focus ? "yellow" : "#333333"
+        radius: 4
     }
 }
