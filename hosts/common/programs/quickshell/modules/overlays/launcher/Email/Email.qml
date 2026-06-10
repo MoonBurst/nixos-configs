@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.LocalStorage
+import QtQuick.Dialogs
 
 Item {
     id: rootWindow
@@ -36,19 +37,84 @@ Item {
     EmailController { id: mailController }
 
     // ============================================================================
-    // CACHE VISUAL PREVIEW LINKER (AUTOMATICALLY MARKS SELECTED EMAIL AS READ)
+    // CACHE VISUAL PREVIEW LINKER (LAZY-LOADING INTERCEPTOR)
     // ============================================================================
     Connections {
         target: mailController
         function onSelectedMailChanged() {
             var activeItem = mailController.selectedMail;
             if (!activeItem) { mailController.activeMailBody = ""; return; }
-            mailController.activeMailBody = activeItem.body_content && activeItem.body_content.trim() !== "" ? activeItem.body_content : "(No plain text variant available.)";
 
-            // Mark email as read on click
-            if (!(activeItem.flags || []).map(f => f.toLowerCase()).includes("seen")) {
+            // If email body is already cached, render instantly.
+            // If body is empty, display placeholder, trigger background fetch queue, and start poller
+            if (activeItem.body_content && activeItem.body_content.trim() !== "") {
+                mailController.activeMailBody = activeItem.body_content;
+            } else {
+                mailController.activeMailBody = "Fetching message body from server...";
+                bodyFetchPoller.lastTargetId = activeItem.id.toString();
+                bodyFetchPoller.attempts = 0;
+                bodyFetchPoller.start();
+
+                var folderArg = getMaildirFolder(activeItem.folder);
+                writeToQueue("FETCH_BODY", activeItem.id.toString(), folderArg, "");
+            }
+
+            // Automatically mark email as READ when selected
+            var flags = activeItem.flags || [];
+            var isUnread = true;
+            for (var i = 0; i < flags.length; i++) {
+                if (flags[i].toLowerCase() === "seen") {
+                    isUnread = false;
+                    break;
+                }
+            }
+            if (isUnread) {
                 rootWindow.handleReadToggle(activeItem, true);
             }
+        }
+    }
+
+    // ============================================================================
+    // DYNAMIC 100ms LAZY BODY POLLING TIMER
+    // ============================================================================
+    Timer {
+        id: bodyFetchPoller
+        interval: 100
+        running: false
+        repeat: true
+
+        property string lastTargetId: ""
+        property int attempts: 0
+
+        onTriggered: {
+            attempts++;
+            if (attempts > 30) { // Timeout after 3 seconds of silent failures
+                bodyFetchPoller.stop();
+                return;
+            }
+
+            var xhr = new XMLHttpRequest();
+            xhr.onreadystatechange = function() {
+                if (xhr.readyState === XMLHttpRequest.DONE && xhr.status === 200) {
+                    var lines = xhr.responseText.split("\n");
+                    if (lines.length >= 2) {
+                        var bodyId = lines[0].trim();
+                        if (bodyId === bodyFetchPoller.lastTargetId) {
+                            var bodyText = lines.slice(1).join("\n");
+                            mailController.activeMailBody = bodyText;
+
+                            // Save permanently in cache memory context
+                            var activeItem = mailController.selectedMail;
+                            if (activeItem && activeItem.id.toString() === bodyId) {
+                                activeItem.body_content = bodyText;
+                            }
+                            bodyFetchPoller.stop();
+                        }
+                    }
+                }
+            }
+            xhr.open("GET", "file:///tmp/qmail_active_body.txt", true);
+            xhr.send();
         }
     }
 
@@ -67,6 +133,9 @@ Item {
         } catch (err) { console.log("[Local Queue Error]: " + err); }
     }
 
+    // ============================================================================
+    // NATIVE MAILDIR ROUTERS
+    // ============================================================================
     function getMaildirFolder(folderLabel) {
         var label = (folderLabel || "").toLowerCase();
         var map = { "inbox": "INBOX", "starred": ".[Gmail].Starred", "all": ".[Gmail].All Mail", "drafts": ".[Gmail].Drafts", "sent": ".[Gmail].Sent Mail", "trash": ".[Gmail].Trash", "spam": ".[Gmail].Spam" };
@@ -222,6 +291,11 @@ Item {
             EmailPreview {
                 width: rootWindow.previewColumnWidth; height: parent.height; activeMailObject: mailController.selectedMail; activeMailBodyText: mailController.activeMailBody; focus: false
                 onContactRequested: (email) => contactModalOverlay.openContactPrompt(email)
+
+                // Direct attachments download request hook
+                onDownloadAttachmentsRequested: (msgId, folderLabel) => {
+                    rootWindow.writeToQueue("DOWNLOAD_ATTACHMENTS", msgId, getMaildirFolder(folderLabel), "");
+                }
             }
         }
 
@@ -229,6 +303,11 @@ Item {
             id: composeWindowOverlay; anchors.fill: parent; visible: mailController.isComposing
             onEscapeDismissRequested: { mailController.isComposing = false; mailListView.forceActiveFocus(); }
             onDispatchMailRequested: (to, subject, body) => { rootWindow.handleOutboundDelivery(to, subject, body); mailListView.forceActiveFocus(); }
+
+            // Trigger root-level native file selection dialog when attachment is requested inside modal
+            onAttachmentRequested: {
+                fileDialog.open();
+            }
         }
 
         // ============================================================================
@@ -249,7 +328,7 @@ Item {
                     anchors.fill: parent; anchors.margins: 20; spacing: 15
 
                     Text { text: "ADD TO CONTACTS"; font.family: (typeof theme !== 'undefined') ? theme.fontFamily : "Fira Sans"; font.pixelSize: (typeof theme !== 'undefined') ? theme.globalFontSize : 20; font.bold: true; color: (typeof theme !== 'undefined') ? theme.base05 : "#f7f700" }
-                    Text { text: "Email: " + contactModalOverlay.targetEmail; font.family: (typeof theme !== 'undefined') ? theme.fontFamily : "Fira Sans"; font.pixelSize: (typeof theme !== 'undefined') ? theme.globalFontSize - 4 : 16; color: (typeof theme !== 'undefined') ? theme.base06 : "#ebdbb2"; elide: Text.ElideRight; width: parent.width }
+                    Text { text: "Email: " + contactModalOverlay.targetEmail; font.family: (typeof theme !== 'undefined') ? theme.fontFamily : "Fira Sans" ; font.pixelSize: (typeof theme !== 'undefined') ? theme.globalFontSize - 4 : 16; color: (typeof theme !== 'undefined') ? theme.base06 : "#ebdbb2"; elide: Text.ElideRight; width: parent.width }
 
                     Rectangle {
                         width: parent.width; height: 40; color: (typeof theme !== 'undefined') ? theme.base00 : "#121212"; border.color: nicknameInput.activeFocus ? rootWindow.innerBorderColor : ((typeof theme !== 'undefined') ? theme.base01 : "#0f0f0f"); border.width: 1; radius: 6
@@ -327,6 +406,99 @@ Item {
 
             Shortcut { sequence: "Escape"; enabled: helpModalOverlay.visible; onActivated: { helpModalOverlay.visible = false; mailListView.forceActiveFocus(); } }
             Shortcut { sequence: "Shift+?"; enabled: helpModalOverlay.visible; onActivated: { helpModalOverlay.visible = false; mailListView.forceActiveFocus(); } }
+        }
+    }
+
+    // ============================================================================
+    // ALWAYS-ON ROOT WINDOW DRAG & DROP AREA
+    // ============================================================================
+    DropArea {
+        id: rootDropArea
+        anchors.fill: parent
+        // Active ONLY when compose window and modals are closed
+        enabled: !mailController.isComposing && !contactModalOverlay.visible && !helpModalOverlay.visible
+
+        onEntered: (drag) => {
+            if (drag.hasUrls) {
+                drag.acceptProposedAction();
+                rootDropOverlay.visible = true; // Show nice visual root drag-over feedback
+            }
+        }
+
+        onExited: {
+            rootDropOverlay.visible = false;
+        }
+
+        onDropped: (drop) => {
+            if (drop.hasUrls) {
+                // 1. Instantly open compose modal and initialize blank draft
+                mailController.isComposing = true;
+                composeWindowOverlay.prepopulateForm("", "", "");
+
+                // 2. Loop through dropped files and append standard MML tags directly to the text box
+                for (var i = 0; i < drop.urls.length; i++) {
+                    var path = drop.urls[i].toString();
+                    if (path.startsWith("file://")) {
+                        path = path.substring(7);
+                    }
+                    path = decodeURIComponent(path);
+                    composeWindowOverlay.bodyInput.text += "\n<#part filename=\"" + path + "\">\n<#/part>\n";
+                }
+                drop.acceptProposedAction();
+            }
+            rootDropOverlay.visible = false;
+        }
+    }
+
+    // Visual root drag-and-drop feedback overlay
+    Rectangle {
+        id: rootDropOverlay
+        anchors.fill: parent
+        color: "#E00f0f0f" // transparent dark
+        visible: false
+        z: 110 // Top layer
+
+        Rectangle {
+            width: parent.width - 80
+            height: parent.height - 80
+            color: "transparent"
+            border.color: rootWindow.innerBorderColor
+            border.width: 4
+            radius: 10
+            anchors.centerIn: parent
+
+            Column {
+                anchors.centerIn: parent
+                spacing: 15
+
+                Text { text: "📥"; font.pixelSize: 64; anchors.horizontalCenter: parent.horizontalCenter }
+                Text {
+                    text: "DROP TO COMPOSE NEW EMAIL WITH ATTACHMENTS"
+                    font.family: (typeof theme !== 'undefined') ? theme.fontFamily : "Fira Sans"
+                    font.pixelSize: (typeof theme !== 'undefined') ? theme.globalFontSize + 4 : 24
+                    font.bold: true
+                    color: (typeof theme !== 'undefined') ? theme.base06 : "#ebdbb2"
+                    anchors.horizontalCenter: parent.horizontalCenter
+                }
+            }
+        }
+    }
+
+    // Root-level file selection dialog (Allows selecting multiple files cleanly using system portals)
+    FileDialog {
+        id: fileDialog
+        title: "Select File(s) to Attach"
+        fileMode: FileDialog.OpenFiles // Multi-file selection mode enabled
+        onAccepted: {
+            for (var i = 0; i < selectedFiles.length; i++) {
+                var path = selectedFiles[i].toString();
+                if (path.startsWith("file://")) {
+                    path = path.substring(7); // Strip schema prefix
+                }
+                path = decodeURIComponent(path); // Decode URL-encoded spaces and characters
+                // Appends the compiled MML tag directly to the body input text field
+                composeWindowOverlay.bodyInput.text += "\n<#part filename=\"" + path + "\">\n<#/part>\n";
+            }
         }
     }
 }
