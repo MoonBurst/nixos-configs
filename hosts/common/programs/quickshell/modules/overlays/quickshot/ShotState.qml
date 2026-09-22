@@ -3,11 +3,9 @@ pragma Singleton
 import Quickshell
 import QtQuick
 
-// Shared, cross-monitor session state.
 Singleton {
     id: root
 
-    // Currently selected tool.
     property string tool: "select"
     property color strokeColor: Style.annotationPalette[0]
     property real strokeWidth: 4
@@ -15,16 +13,8 @@ Singleton {
 
     property int counterValue: 1
 
-    // ---- Watermark & Dual-Stage Scanner State ---------------------------------
     property string watermarkText: ""
-    // 0.009 (0.9%): Ultra-stealth. Completely invisible to the naked eye,
-    // but amplified into crisp binary text by the 2-stage scanner.
-    property real watermarkOpacity: 0.009
-    property bool revealWatermark: false
-    // Toggles real-time high-contrast scanner
     property bool scanMode: false
-    // Contrast pivot threshold: shifts the scanner to decode dark vs light images
-    property real scanThreshold: 0.38
 
     property string activeScreen: ""
     property bool finishing: false
@@ -59,7 +49,6 @@ Singleton {
         return root.activeScreen === "" || root.activeScreen === name;
     }
 
-    // ---- Paths ---------------------------------------------------------------
     function home() {
         var h = Quickshell.env("HOME");
         return (h && h.length > 0) ? h : "/tmp";

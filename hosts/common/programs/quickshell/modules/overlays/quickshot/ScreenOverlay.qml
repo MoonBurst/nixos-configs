@@ -1,10 +1,9 @@
 import Quickshell
 import Quickshell.Wayland
 import QtQuick
-import QtQuick.Effects
 
-// A full-screen overlay with rubber-band selection, annotation tools,
-// faint watermarking, and a Dual-Stage GPU Binary Contrast Scanner.
+// A streamlined full-screen overlay with region selection, annotation tools,
+// sub-threshold chromatic watermarking, and fast high-pass extraction.
 PanelWindow {
     id: root
 
@@ -32,6 +31,7 @@ PanelWindow {
     property bool hasSelection: false
     property bool creating: false
     property bool exporting: false
+    property int revealKey: 0
 
     readonly property bool ready: shot.hasContent
     readonly property string selfTestMode: {
@@ -44,7 +44,7 @@ PanelWindow {
     readonly property bool isOwner: ShotState.activeScreen === modelData.name
     readonly property bool showChrome: ready && !exporting && (creating || hasSelection)
     readonly property real captureScale: shot.sourceSize.width > 0
-    ? shot.sourceSize.width / Math.max(1, width) : 1
+        ? shot.sourceSize.width / Math.max(1, width) : 1
 
     property string _mode: ""
 
@@ -106,49 +106,6 @@ PanelWindow {
                     paintCursor: false
                 }
 
-                // ---- Dual-Stage Real-Time GPU Binary Contrast Scanner ----
-                // Stage 1: Crop & pivot contrast around background threshold
-                ShaderEffectSource {
-                    id: stage1Source
-                    sourceItem: shot
-                    sourceRect: Qt.rect(root.selX, root.selY, Math.max(1, root.selW), Math.max(1, root.selH))
-                    visible: false
-                    live: true
-                }
-
-                MultiEffect {
-                    id: stage1Effect
-                    width: Math.max(1, root.selW)
-                    height: Math.max(1, root.selH)
-                    visible: false // Internal texture pipeline to Stage 2
-
-                    source: stage1Source
-                    contrast: 0.88
-                    saturation: -1.0
-                    brightness: ShotState.scanThreshold
-                }
-
-                // Stage 2: Binary hard clipper (slams subtle shifts into crisp solid black & white)
-                ShaderEffectSource {
-                    id: stage2Source
-                    sourceItem: stage1Effect
-                    visible: false
-                    live: true
-                }
-
-                MultiEffect {
-                    id: realTimeScanEffect
-                    x: root.selX
-                    y: root.selY
-                    width: Math.max(1, root.selW)
-                    height: Math.max(1, root.selH)
-                    visible: ShotState.scanMode && root.hasSelection
-
-                    source: stage2Source
-                    contrast: 0.96   // Extreme binary contrast cutoff
-                    brightness: 0.0
-                }
-
                 AnnotationCanvas {
                     id: canvas
                     anchors.fill: parent
@@ -162,7 +119,6 @@ PanelWindow {
             }
         }
 
-        // Keep requesting frame until delivered
         Timer {
             interval: 120
             repeat: true
@@ -202,6 +158,18 @@ PanelWindow {
             }
         }
 
+        // 2b. High-Pass Live Extraction Viewport (Displays revealed watermark directly inside the box)
+        Image {
+            id: liveRevealOverlay
+            x: root.selX
+            y: root.selY
+            width: root.selW
+            height: root.selH
+            visible: ShotState.scanMode && root.hasSelection && status === Image.Ready
+            source: ShotState.scanMode ? ("file:///tmp/test_fingerprints/REVEALED_LEAK.png?t=" + root.revealKey) : ""
+            z: 25
+        }
+
         // 3. Selection outline
         Rectangle {
             visible: root.showChrome
@@ -210,7 +178,7 @@ PanelWindow {
             width: root.selW
             height: root.selH
             color: "transparent"
-            border.color: ShotState.scanMode ? "#ff007f" : Style.selectionBorder
+            border.color: ShotState.scanMode ? "#00f0ff" : Style.selectionBorder
             border.width: Style.selectionBorderWidth
         }
 
@@ -249,7 +217,7 @@ PanelWindow {
                 color: Style.text
                 font.family: Style.fontFamily
                 font.pixelSize: 15
-                text: "Drag over an image to scan it    •    Esc to cancel"
+                text: "Drag over an image to crop/scan    •    Esc to cancel"
             }
         }
 
@@ -318,6 +286,9 @@ PanelWindow {
                 root.selX = nx;
                 root.selY = ny;
                 canvas.translateAll(dx, dy);
+            }
+            onReleased: {
+                if (ShotState.scanMode) root.executeHighPassReveal();
             }
         }
 
@@ -496,6 +467,7 @@ PanelWindow {
                 cx: root.selX + modelData.fx * root.selW
                 cy: root.selY + modelData.fy * root.selH
                 onMoved: function (gx, gy) { root.resizeTo(modelData.role, gx, gy); }
+                onFinished: if (ShotState.scanMode) root.executeHighPassReveal()
             }
         }
 
@@ -521,7 +493,7 @@ PanelWindow {
             onCancel: root.cancel()
         }
 
-        // 11. Persistent Watermark & Dual-Stage Real-Time Scanner Bar
+        // 11. Persistent Watermark & Fast Reveal Bar
         Rectangle {
             id: watermarkBadge
             visible: root.ready && root.active && !root.exporting
@@ -530,14 +502,12 @@ PanelWindow {
             anchors.topMargin: 16
             z: 99999
 
-            width: ShotState.scanMode ? 560 : 420
+            width: 440
             height: 36
             radius: 8
             color: Style.panel
-            border.color: ShotState.scanMode ? "#ff007f" : (ShotState.watermarkText.length > 0 ? (Style.selectionBorder || ShotState.strokeColor) : Style.panelBorder)
+            border.color: ShotState.watermarkText.length > 0 ? (Style.selectionBorder || ShotState.strokeColor) : Style.panelBorder
             border.width: 1.5
-
-            Behavior on width { NumberAnimation { duration: 150; easing.type: Easing.OutQuad } }
 
             MouseArea {
                 anchors.fill: parent
@@ -557,15 +527,14 @@ PanelWindow {
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
                     text: "≋"
-                    color: ShotState.watermarkText.length > 0 ? (Style.selectionBorder || ShotState.strokeColor) : Style.text
-                    font.pixelSize: 15
+                    color: ShotState.watermarkText.length > 0 ? Style.accent : Style.text
+                    font.pixelSize: 18
                 }
 
                 Item {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: ShotState.scanMode ? 140 : (parent.width - 200)
+                    width: parent.width - 150
                     height: parent.height
-                    clip: true
 
                     TextInput {
                         id: watermarkInputField
@@ -581,7 +550,7 @@ PanelWindow {
                         Text {
                             anchors.fill: parent
                             verticalAlignment: Text.AlignVCenter
-                            text: "Secret watermark..."
+                            text: "Target watermark (e.g. testing)..."
                             color: "#6c7086"
                             font.family: Style.fontFamily
                             font.pixelSize: 13
@@ -594,63 +563,27 @@ PanelWindow {
                     }
                 }
 
-                // Eye Preview Toggle
-                Rectangle {
-                    id: revealSwitch
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: 36
-                    height: 22
-                    radius: 11
-                    color: ShotState.revealWatermark ? ShotState.strokeColor : "#313244"
-
-                    Behavior on color { ColorAnimation { duration: 150 } }
-
-                    Rectangle {
-                        anchors.verticalCenter: parent.verticalCenter
-                        x: ShotState.revealWatermark ? parent.width - width - 2 : 2
-                        width: 18
-                        height: 18
-                        radius: 9
-                        color: "#ffffff"
-
-                        Behavior on x { NumberAnimation { duration: 150; easing.type: Easing.OutQuad } }
-
-                        Text {
-                            anchors.centerIn: parent
-                            text: "👁"
-                            font.pixelSize: 10
-                            color: ShotState.revealWatermark ? "#11111b" : "#6c7086"
-                        }
-                    }
-
-                    MouseArea {
-                        anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: ShotState.revealWatermark = !ShotState.revealWatermark
-                    }
-                }
-
-                // Instant Real-Time Dual-Stage Contrast Scanner Button
+                // High-Pass Extraction Reveal Button
                 Rectangle {
                     id: scanButton
                     anchors.verticalCenter: parent.verticalCenter
-                    width: 76
+                    width: 86
                     height: 24
                     radius: 6
-                    color: ShotState.scanMode ? "#ff007f" : "#24273a"
-                    border.color: ShotState.scanMode ? "#ff007f" : "#494d64"
+                    color: ShotState.scanMode ? "#00f0ff" : "#24273a"
+                    border.color: ShotState.scanMode ? "#00f0ff" : "#494d64"
                     border.width: 1
 
                     Row {
                         anchors.centerIn: parent
                         spacing: 4
                         Text {
-                            text: "🔬"
+                            text: "🔍"
                             font.pixelSize: 11
                         }
                         Text {
-                            text: ShotState.scanMode ? "BOOST ON" : "SCAN"
-                            color: ShotState.scanMode ? "#ffffff" : Style.text
+                            text: ShotState.scanMode ? "HIDE" : "REVEAL"
+                            color: ShotState.scanMode ? "#11111b" : Style.text
                             font.pixelSize: 10
                             font.bold: true
                         }
@@ -661,89 +594,12 @@ PanelWindow {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             if (!root.hasSelection) {
-                                root.notify("Scanner", "Drag a box around an image on your screen first.", false);
+                                root.notify("Revealer", "Select a region on your screen first.", false);
                                 return;
                             }
                             ShotState.scanMode = !ShotState.scanMode;
-                        }
-                    }
-                }
-
-                // ---- Real-Time Contrast Pivot Controls (Active in SCAN MODE) ----
-                Row {
-                    visible: ShotState.scanMode
-                    spacing: 5
-                    anchors.verticalCenter: parent.verticalCenter
-
-                    // Dark background preset (e.g. Discord, terminal, dark editor)
-                    Rectangle {
-                        width: 44
-                        height: 22
-                        radius: 4
-                        color: ShotState.scanThreshold > 0.1 ? "#ff007f" : "#313244"
-                        Text {
-                            anchors.centerIn: parent
-                            text: "DARK"
-                            color: "#ffffff"
-                            font.pixelSize: 9
-                            font.bold: true
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: ShotState.scanThreshold = 0.38
-                        }
-                    }
-
-                    // Light background preset (e.g. white web pages, documents)
-                    Rectangle {
-                        width: 44
-                        height: 22
-                        radius: 4
-                        color: ShotState.scanThreshold < -0.1 ? "#ff007f" : "#313244"
-                        Text {
-                            anchors.centerIn: parent
-                            text: "LIGHT"
-                            color: "#ffffff"
-                            font.pixelSize: 9
-                            font.bold: true
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: ShotState.scanThreshold = -0.38
-                        }
-                    }
-
-                    // Smooth Threshold Scrubber Track
-                    Rectangle {
-                        id: scrubberTrack
-                        width: 65
-                        height: 12
-                        radius: 6
-                        color: "#181825"
-                        border.color: "#45475a"
-                        border.width: 1
-                        anchors.verticalCenter: parent.verticalCenter
-
-                        Rectangle {
-                            id: scrubberHandle
-                            width: 12
-                            height: 12
-                            radius: 6
-                            color: "#ffffff"
-                            x: Math.max(0, Math.min(scrubberTrack.width - width, (scrubberTrack.width - width) * ((ShotState.scanThreshold + 0.8) / 1.6)))
-
-                            MouseArea {
-                                anchors.fill: parent
-                                drag.target: parent
-                                drag.axis: Drag.XAxis
-                                drag.minimumX: 0
-                                drag.maximumX: scrubberTrack.width - scrubberHandle.width
-                                onPositionChanged: {
-                                    var progress = scrubberHandle.x / (scrubberTrack.width - scrubberHandle.width);
-                                    ShotState.scanThreshold = -0.8 + progress * 1.6;
-                                }
+                            if (ShotState.scanMode) {
+                                root.executeHighPassReveal();
                             }
                         }
                     }
@@ -769,6 +625,43 @@ PanelWindow {
                 }
             }
         }
+    }
+
+    // ---- High-Speed Native ImageMagick High-Pass Revealer --------------------
+    function executeHighPassReveal() {
+        if (!hasSelection) return;
+
+        var rx = Math.round(selX);
+        var ry = Math.round(selY);
+        var rw = Math.max(1, Math.round(selW));
+        var rh = Math.max(1, Math.round(selH));
+        
+        exportClip.x = rx; exportClip.y = ry;
+        exportClip.width = rw; exportClip.height = rh;
+        captureRoot.x = -rx; captureRoot.y = -ry;
+        
+        exportClip.grabToImage(function (cropResult) {
+            exportClip.x = 0; exportClip.y = 0;
+            exportClip.width = Qt.binding(function () { return root.width; });
+            exportClip.height = Qt.binding(function () { return root.height; });
+            captureRoot.x = 0; captureRoot.y = 0;
+            
+            if (!cropResult) return;
+            var cropPath = "/tmp/test_fingerprints/captured_leak_temp.png";
+            var outPath = "/tmp/test_fingerprints/REVEALED_LEAK.png";
+            cropResult.saveToFile(cropPath);
+
+            // Fast high-pass subtraction with Level 1 compression (lightning speed)
+            var cmd = [
+                "sh", "-c",
+                "mkdir -p /tmp/test_fingerprints; " +
+                "magick " + ShotState.shQuote(cropPath) + " -channel B -separate \\( +clone -blur 0x2 \\) -compose Subtract -composite -auto-level -define png:compression-level=1 " + ShotState.shQuote(outPath) + "; " +
+                "rm -f " + ShotState.shQuote(cropPath) + "; " +
+                "notify-send -a Quickshot '🔍 REVEAL COMPLETE' 'Revealed directly inside your selection box.'"
+            ];
+            Quickshell.execDetached(cmd);
+            root.revealKey = new Date().getTime();
+        });
     }
 
     // ---- Deferred grab -------------------------------------------------------
@@ -926,43 +819,40 @@ PanelWindow {
         : "/tmp/quickshot-selftest.png";
 
         var ok = result.saveToFile(path);
-        if (ok && mode === "copy") {
-            Quickshell.execDetached(["sh", "-c", "wl-copy --type image/png < " + ShotState.shQuote(path)]);
-            notify("Copied to clipboard", path, false);
-        } else if (ok && mode === "save") {
-            notify("Screenshot saved", path, true);
+        if (ok && (mode === "copy" || mode === "save")) {
+            var targetName = ShotState.watermarkText ? ShotState.watermarkText.trim() : "";
+            var embedCmd = "";
+            
+            // Ultra-fast single-process ImageMagick embedder with Level 1 PNG speed
+            if (targetName.length > 0) {
+                embedCmd = "magick " + ShotState.shQuote(path) + " " +
+                           "\\( -size 240x220 xc:none -fill 'rgba(100, 0, 255, 0.008)' " +
+                           "-font 'Liberation-Sans-Bold' -pointsize 20 -gravity Center " +
+                           "-annotate +0+0 " + ShotState.shQuote(targetName) + " " +
+                           "-distort ScaleRotateTranslate 30 -write mpr:text +delete \\) " +
+                           "\\( +clone -tile mpr:text -draw 'color 0,0 reset' \\) -compose Over -composite -define png:compression-level=1 " + ShotState.shQuote(path) + " && ";
+            }
+            
+            var actionCmd = (mode === "copy")
+                ? ("wl-copy < " + ShotState.shQuote(path) + " && notify-send -a Quickshot 'Copied to clipboard' 'Watermark: " + (targetName.length > 0 ? targetName : "none") + "'")
+                : ("notify-send -a Quickshot 'Screenshot saved' " + ShotState.shQuote(path));
+
+            Quickshell.execDetached(["sh", "-c", embedCmd + actionCmd]);
         } else if (ok && mode === "ocr") {
             var ocrCmd = [
                 "sh", "-c",
-                "if ! command -v tesseract >/dev/null 2>&1; then " +
-                "  notify-send -a Quickshot \"OCR Error\" \"Tesseract is not installed.\"; " +
-                "  rm -f " + ShotState.shQuote(path) + "; " +
-                "  exit 1; " +
-                "fi; " +
-                "if ! command -v wl-copy >/dev/null 2>&1; then " +
-                "  notify-send -a Quickshot \"OCR Error\" \"wl-copy is not installed.\"; " +
-                "  rm -f " + ShotState.shQuote(path) + "; " +
-                "  exit 1; " +
-                "fi; " +
-                "text=$(tesseract " + ShotState.shQuote(path) + " stdout 2>/dev/null | tr -d '\\f' | sed '/./,$!d'); " +
-                "if [ -n \"$text\" ]; then " +
-                "  printf \"%s\" \"$text\" | wl-copy; " +
-                "  notify-send -a Quickshot \"Text Copied\" \"$text\"; " +
-                "else " +
-                "  notify-send -a Quickshot \"OCR Failed\" \"No text found in the selected region.\"; " +
-                "fi; " +
-                "rm -f " + ShotState.shQuote(path)
+                "text=$(tesseract " + ShotState.shQuote(path) + " stdout 2>/dev/null); if [ -n \"$text\" ]; then printf \"%s\" \"$text\" | wl-copy; notify-send -a Quickshot 'Text Copied' \"$text\"; fi; rm -f " + ShotState.shQuote(path)
             ];
             Quickshell.execDetached(ocrCmd);
         }
         Qt.quit();
     }
 
-    function notify(summary, path, withFile) {
+    function notify(summary, body, withIcon) {
         Quickshell.execDetached([
             "notify-send", "-a", "Quickshot",
-            "-i", withFile ? path : "image-x-generic",
-            summary, path
+            "-i", withIcon ? "image-x-generic" : "dialog-information",
+            summary, body
         ]);
     }
 
