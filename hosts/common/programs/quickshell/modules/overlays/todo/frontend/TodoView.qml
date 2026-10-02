@@ -23,9 +23,9 @@ Item {
     readonly property int innerCardActiveThickness: globalBorderWidth + 2
 
     readonly property int fieldHeight: (shell && shell.settingsManager)
-        ? shell.settingsManager.getWindowFieldHeight("todo", 58) : 58
+    ? shell.settingsManager.getWindowFieldHeight("todo", 58) : 58
     readonly property int overlayFontSize: (shell && shell.settingsManager && shell.settingsManager.overlayFontSize > 0)
-        ? shell.settingsManager.overlayFontSize : 18
+    ? shell.settingsManager.overlayFontSize : 18
 
     property int pillBtnHeight: Math.max(44, globalFontSize + 24)
     property int pillBtnRadius: pillBtnHeight / 2
@@ -37,6 +37,16 @@ Item {
             todoListView.currentIndex = -1;
             Qt.callLater(() => taskInput.forceActiveFocus());
         }
+    }
+
+    // Safely schedules the breakout without clashing with active event managers
+    function forceExitEdit(savedIndex) {
+        engine.editingTaskId = -1;
+        todoListView.currentIndex = -1;
+        todoListView.forceActiveFocus();
+        Qt.callLater(() => {
+            todoListView.currentIndex = savedIndex;
+        });
     }
 
     Component.onCompleted: Qt.callLater(() => clearAndFocus())
@@ -247,19 +257,16 @@ Item {
                         if (editItem) { engine.editingTaskId = editItem.id; event.accepted = true; }
                     }
                 }
-
                 delegate: Rectangle {
                     id: delegateCard
                     readonly property bool isSelected: (index === todoListView.currentIndex) && todoListView.activeFocus
                     readonly property bool isThisItemEditing: engine.editingTaskId === model.id
-
                     width: todoListView.width - 12
                     height: isThisItemEditing ? Math.max(54, inlineEditLayout.implicitHeight + 16) : Math.max(50, taskRowLayout.implicitHeight + 16)
                     color: viewRoot.fieldBg
                     radius: Math.max(4, viewRoot.defaultCardRadius - 4)
                     border.color: isThisItemEditing ? ((theme && theme.base08) ? theme.base08 : "#ff5555") : (isSelected ? viewRoot.innerCardActiveBorder : viewRoot.innerCardInactiveBorder)
                     border.width: isSelected || isThisItemEditing ? viewRoot.innerCardActiveThickness : 1
-
                     onIsThisItemEditingChanged: {
                         if (isThisItemEditing) {
                             Qt.callLater(() => {
@@ -268,14 +275,12 @@ Item {
                             });
                         }
                     }
-
                     RowLayout {
                         id: taskRowLayout
                         anchors.fill: parent
                         anchors.margins: 12
                         spacing: 12
                         visible: !delegateCard.isThisItemEditing
-
                         Rectangle {
                             width: 24
                             height: 24
@@ -283,7 +288,6 @@ Item {
                             color: model.completed ? viewRoot.innerCardActiveBorder : "transparent"
                             border.color: model.completed ? viewRoot.innerCardActiveBorder : viewRoot.placeholderTextColor
                             border.width: 1.5
-
                             Text {
                                 anchors.centerIn: parent
                                 visible: model.completed
@@ -292,7 +296,6 @@ Item {
                                 font.pixelSize: 13
                                 color: (theme && theme.base00) ? theme.base00 : "#000"
                             }
-
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
@@ -303,7 +306,6 @@ Item {
                                 }
                             }
                         }
-
                         Text {
                             text: model.task
                             font.family: viewRoot.todoFontFamily
@@ -314,14 +316,12 @@ Item {
                             wrapMode: Text.Wrap
                         }
                     }
-
                     Item {
                         id: inlineEditLayout
                         anchors.fill: parent
                         anchors.margins: 8
                         visible: delegateCard.isThisItemEditing
                         property real implicitHeight: inlineEditInput.implicitHeight
-
                         TextEdit {
                             id: inlineEditInput
                             anchors.fill: parent
@@ -332,20 +332,37 @@ Item {
                             wrapMode: Text.Wrap
                             selectByMouse: true
                             verticalAlignment: TextEdit.AlignVCenter
-
+                            onActiveFocusChanged: {
+                                if (!activeFocus && engine.editingTaskId === model.id) {
+                                    viewRoot.forceExitEdit(index);
+                                }
+                            }
                             Keys.onPressed: (event) => {
                                 if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                                     engine.saveInlineEdit(model.id, text);
+                                    viewRoot.forceExitEdit(index);
                                     event.accepted = true;
                                 } else if (event.key === Qt.Key_Escape) {
+                                    viewRoot.forceExitEdit(index);
+                                    event.accepted = true;
+                                } else if (event.key === Qt.Key_Up) {
+                                    // Capture key, cleanly drop out of edit mode, then shift selection up safely
+                                    engine.saveInlineEdit(model.id, text);
                                     engine.editingTaskId = -1;
                                     todoListView.forceActiveFocus();
+                                    if (index > 0) todoListView.currentIndex = index - 1;
+                                    event.accepted = true;
+                                } else if (event.key === Qt.Key_Down) {
+                                    // Capture key, cleanly drop out of edit mode, then shift selection down safely
+                                    engine.saveInlineEdit(model.id, text);
+                                    engine.editingTaskId = -1;
+                                    todoListView.forceActiveFocus();
+                                    if (index < todoListView.count - 1) todoListView.currentIndex = index + 1;
                                     event.accepted = true;
                                 }
                             }
                         }
                     }
-
                     MouseArea {
                         anchors.fill: parent
                         z: -1
@@ -357,19 +374,18 @@ Item {
                         }
                         onDoubleClicked: {
                             todoListView.currentIndex = index;
+                            todoListView.forceActiveFocus();
                             engine.editingTaskId = model.id;
                         }
                     }
                 }
             }
         }
-
         // Bottom Filter Bar
         RowLayout {
             Layout.fillWidth: true
             spacing: 15
             visible: engine.activeCategory !== ""
-
             Text { text: "Filter:"; font.bold: true; color: (theme && theme.base05) ? theme.base05 : "yellow" }
             Repeater {
                 model: ["All", "Active", "Completed"]
@@ -397,7 +413,6 @@ Item {
             }
         }
     }
-
     // Modal: Add New List
     Rectangle {
         id: addListOverlay
@@ -406,7 +421,6 @@ Item {
         visible: false
         z: 200
         MouseArea { anchors.fill: parent }
-
         Rectangle {
             width: 400; height: 180
             color: viewRoot.modalBoxBg
@@ -414,7 +428,6 @@ Item {
             border.width: viewRoot.innerCardActiveThickness
             radius: viewRoot.defaultCardRadius
             anchors.centerIn: parent
-
             Column {
                 anchors.fill: parent
                 anchors.margins: 20
