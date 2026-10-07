@@ -1,3 +1,4 @@
+import "../../common" as Common
 pragma Singleton
 
 import Quickshell
@@ -72,6 +73,6 @@ Singleton {
     }
 
     function clipPath() {
-        return (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/quickshot-clip.png";
+        return "/tmp/quickshot-clip.png";
     }
 }

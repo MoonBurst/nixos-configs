@@ -7,7 +7,7 @@ import Quickshell.Wayland
 import Quickshell.Io
 import "." as AlarmInput
 import "../../style"
-import "../../common" as Common
+import "../../common"
 
 Item {
     id: alarmBox
@@ -67,7 +67,12 @@ Item {
     Process {
         id: pwPlayCheckProc
         running: true
-        command: Common.LuaRunner.cmd("modules/bar/alarm/backend/AlarmEngine.lua", "check-player")
+        command: [
+            "sh", "-c",
+            'SCR="' + Quickshell.shellDir + '/modules/bar/alarm/backend/AlarmEngine.lua"; ' +
+            'CMD="lua"; command -v luajit >/dev/null 2>&1 && CMD="luajit"; ' +
+            '"$CMD" "$SCR" check-player'
+        ]
         stdout: SplitParser {
             onRead: data => { alarmBox.hasPwPlay = (data.trim() === "1"); }
         }
@@ -76,7 +81,15 @@ Item {
     Process {
         id: alarmFetcher
         running: true
-        command: Common.LuaRunner.cmd("modules/bar/alarm/backend/AlarmEngine.lua", "poll", alarmBox.stateFile, alarmBox.soundPath)
+        command: [
+            "sh", "-c",
+            'SCR="' + Quickshell.shellDir + '/modules/bar/alarm/backend/AlarmEngine.lua"; ' +
+            'CMD="lua"; command -v luajit >/dev/null 2>&1 && CMD="luajit"; ' +
+            '"$CMD" "$SCR" poll "$1" "$2"',
+            "sh",
+            alarmBox.stateFile,
+            alarmBox.soundPath
+        ]
         stdout: SplitParser {
             onRead: data => { alarmBox.alarmDisplayText = data ? data.trim() : "No Alarm"; }
         }
@@ -85,7 +98,14 @@ Item {
     Process {
         id: alarmCancelEngine
         running: false
-        command: Common.LuaRunner.cmd("modules/bar/alarm/backend/AlarmEngine.lua", "cancel", alarmBox.stateFile)
+        command: [
+            "sh", "-c",
+            'SCR="' + Quickshell.shellDir + '/modules/bar/alarm/backend/AlarmEngine.lua"; ' +
+            'CMD="lua"; command -v luajit >/dev/null 2>&1 && CMD="luajit"; ' +
+            '"$CMD" "$SCR" cancel "$1"',
+            "sh",
+            alarmBox.stateFile
+        ]
     }
 
     Process { id: alarmWriteEngine; running: false }
@@ -160,7 +180,17 @@ Item {
         }
 
         if (totalSeconds > 0) {
-        alarmWriteEngine.command = Common.LuaRunner.cmd("modules/bar/alarm/backend/AlarmEngine.lua", "save", alarmBox.stateFile, currentEpoch.toString(), totalSeconds.toString(), msg);
+            alarmWriteEngine.command = [
+                "sh", "-c",
+                'SCR="' + Quickshell.shellDir + '/modules/bar/alarm/backend/AlarmEngine.lua"; ' +
+                'CMD="lua"; command -v luajit >/dev/null 2>&1 && CMD="luajit"; ' +
+                '"$CMD" "$SCR" save "$1" "$2" "$3" "$4"',
+                "sh",
+                alarmBox.stateFile,
+                currentEpoch.toString(),
+                totalSeconds.toString(),
+                msg
+            ];
             alarmWriteEngine.running = false;
             alarmWriteEngine.running = true;
         }

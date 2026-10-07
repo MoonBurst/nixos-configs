@@ -71,16 +71,8 @@ Item {
 
     Process {
         id: cmdRunner
-        stderr: StdioCollector { id: cmdErr }
-        onExited: (code) => {
+        onExited: {
             unifiedBox.gcRunning = false;
-            if (code !== 0 && cmdErr.text.indexOf("password is required") !== -1) {
-                Quickshell.execDetached([
-                    "notify-send", "-a", "Quickshell", "-u", "critical",
-                    "⚠️ Sudoers Configuration Missing",
-                    "Passwordless sudo (-n) is not configured for this command in /etc/sudoers."
-                ]);
-            }
             recalculateState();
         }
     }

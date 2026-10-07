@@ -6,8 +6,6 @@ import Quickshell.Io
 import "../../common" as Common
 import "./frontend" as Frontend
 
-// Main overlay window for clipboard history management.
-// Runs persistent background watchers that capture copies across the session.
 Common.OverlayWindow {
     id: clipboardWindow
 
@@ -16,20 +14,14 @@ Common.OverlayWindow {
     defaultH: 700
     defaultPolicy: "lazy"
 
-    // Text Watcher: Captures text copies into cliphist.
-    // Checks for the active pass lockfile before storing. When a password
-    // is decrypted, the lockfile exists, preventing cliphist from writing plaintext
-    // passwords to the local history database.
+    // Background cliphist watchers. Run for the shell's whole lifetime so
+    // every clipboard copy is captured regardless of whether the clipboard
+    // window has been opened this session.
     Process {
         id: cliphistWatcherText
         running: true
-        command: [
-            "wl-paste", "--watch", "sh", "-c",
-            '[ -f "${XDG_RUNTIME_DIR:-/tmp}/quickshell-pass-copying" ] || exec cliphist store'
-        ]
+        command: ["wl-paste", "--watch", "cliphist", "store"]
     }
-
-    // Image Watcher: Captures copied images and screenshots into cliphist.
     Process {
         id: cliphistWatcherImage
         running: true

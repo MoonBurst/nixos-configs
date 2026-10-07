@@ -1,7 +1,6 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import "../../common" as Common
 import "../../style"
 
 Item {
@@ -21,17 +20,6 @@ Item {
     width: implicitWidth
     height: parent ? parent.height : 40
 
-    function parseWpctlLine(lineData) {
-        if (!lineData) return;
-        var clean = lineData.trim();
-        var isMuted = clean.indexOf("[MUTED]") !== -1;
-        var match = clean.match(/Volume:\s+([0-9.]+)/);
-        var vNum = "--%";
-        if (match) vNum = Math.round(parseFloat(match[1]) * 100) + "%";
-        var txtColor = isMuted ? audioBox.themeBase08.toString() : audioBox.themeBase05.toString();
-        audioBox.audioDisplayText = "<font color='" + audioBox.themeBase05 + "'>Audio:</font> <font color='" + txtColor + "'> " + vNum + "</font>";
-    }
-
     SlantedBox {
         id: bg
         anchors.fill: parent
@@ -41,34 +29,41 @@ Item {
         slantWidth: audioBox.slantWidth
     }
 
-    Timer {
-        id: volumeQueryDebounce
-        interval: 60
-        repeat: false
-        onTriggered: {
-            audioQueryTrigger.running = false;
-            audioQueryTrigger.running = true;
-        }
-    }
-
-    // Listens to PipeWire sink volume/mute events and catches external keybind updates
+    // 1. HIGH-PERFORMANCE PERSISTENT AUDIO MONITOR
+    // Stays alive permanently, reading volume changes from stdout without timer loops
     Process {
         id: audioListener
         running: true
-        command: ["sh", "-c", "pactl subscribe 2>/dev/null | grep --line-buffered -E \"'change' on sink|'change' on server\""]
+        command: ["sh", "-c", "wpctl get-volume @DEFAULT_AUDIO_SINK@; pw-mon -b | grep --line-buffered -E 'sinks|volume|mute'"]
+        
+        function parseWpctlLine(lineData) {
+            if (!lineData) return;
+            var clean = lineData.trim();
+            var isMuted = clean.indexOf("[MUTED]") !== -1;
+            var match = clean.match(/Volume:\s+([0-9.]+)/);
+            var vNum = "--%";
+            if (match) vNum = Math.round(parseFloat(match[1]) * 100) + "%";
+            var txtColor = isMuted ? audioBox.themeBase08.toString() : audioBox.themeBase05.toString();
+            audioBox.audioDisplayText = "<font color='" + audioBox.themeBase05 + "'>Audio:</font> <font color='" + txtColor + "'> " + vNum + "</font>";
+        }
+
         stdout: SplitParser {
             splitMarker: "\n"
-            onRead: data => volumeQueryDebounce.restart()
+            onRead: data => {
+                // Whenever PipeWire emits a volume event, fetch the clean string value instantly
+                audioQueryTrigger.running = false;
+                audioQueryTrigger.running = true;
+            }
         }
     }
 
-    // Fetches real-time volume levels safely
+    // Quick one-pass helper to parse real-time levels safely
     Process {
         id: audioQueryTrigger
         running: true
         command: ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]
         stdout: SplitParser {
-            onRead: data => audioBox.parseWpctlLine(data)
+            onRead: data => audioListener.parseWpctlLine(data)
         }
     }
 
@@ -103,10 +98,14 @@ Item {
         clip: true
     }
 
+    // Optimized On-Demand Device Switching Task
     Process {
         id: deviceToggleProcess
         running: false
-        command: Common.LuaRunner.cmd("modules/bar/sound/backend/SinkSwitcher.lua")
+        command: [
+            "sh", "-c",
+            "SCR=\"$HOME/nix/hosts/common/scripts/sound_sink_switcher.sh\"; if [ -x \"$SCR\" ]; then \"$SCR\"; else next_sink=$(wpctl status | awk '/Sinks:/{flag=1; next} /Sources:/{flag=0} flag && /^[ \\t]+[0-9]+/ {print $1}' | tr -d '.' | grep -v '*' | head -n 1); [ -n \"$next_sink\" ] && wpctl set-default \"$next_sink\"; fi"
+        ]
         onExited: audioQueryTrigger.running = true
     }
 

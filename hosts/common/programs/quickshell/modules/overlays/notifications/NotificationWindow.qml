@@ -1,3 +1,4 @@
+import "../../common" as Common
 import "../../common/Utils.js" as Utils
 import QtQuick
 import QtQuick.Controls 2
@@ -245,7 +246,7 @@ Item {
                 onStatusChanged: {
                     if (status === Image.Ready && activeNotifId !== -1) {
                         let notifId = activeNotifId;
-                        let localPath = (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/qs_avatar_notif_" + notifId + ".png";
+                        let localPath = "/tmp/qs_avatar_notif_" + notifId + ".png";
 
                         grabToImage(function(result) {
                             if (result.saveToFile(localPath)) {
