@@ -1,6 +1,24 @@
-{ config, pkgs, lib, ... }: {
+{ config, pkgs, lib, inputs ? { }, ... }:
+
+let
+  # One package set for the unstable parts of the Matrix stack (continuwuity,
+  # both bridges, cloudflared). Shared through _module.args so the per-service
+  # files do not each import nixpkgs-unstable on their own.
+  unstablePkgs = import (if inputs ? nixpkgs-unstable then inputs.nixpkgs-unstable else pkgs.path) {
+    system = pkgs.stdenv.hostPlatform.system;
+    config = {
+      permittedInsecurePackages = [ "olm-3.2.16" ];
+    };
+  };
+in
+{
+  _module.args.unstablePkgs = unstablePkgs;
+
   imports = [
     ./matrix.nix
+    ./mautrix-discord.nix
+    ./tumblr-bridge.nix
+    ./nginx.nix
     ./navidrome.nix
     ./microbin.nix
     ./share-approver.nix
@@ -11,7 +29,6 @@
   services.postgresql = {
     enable = true;
     package = pkgs.postgresql_16;
-    enableTCPIP = true;
 
     ensureDatabases = [
       "mautrix-discord"

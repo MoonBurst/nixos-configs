@@ -26,6 +26,20 @@ let
     cp -r ${inputs.night-diamond-moon}/cursors $out/share/icons/Night-Diamond-Moon/cursors
     cp ${inputs.night-diamond-moon}/index.theme $out/share/icons/Night-Diamond-Moon/index.theme
   '';
+
+  fallbackFonts = [
+    "DejaVu Sans"
+    "Symbola"
+    "STIX Two Math"
+    "STIX Two Text"
+    "Noto Sans"
+    "Noto Sans Symbols"
+    "Noto Sans Symbols 2"
+    "Noto Sans Egyptian Hieroglyphs"
+    "Noto Sans Bamum"
+    "Unifont"
+    "Unifont Upper"
+  ];
 in
 {
   imports = [ inputs.stylix.nixosModules.stylix ];
@@ -39,6 +53,57 @@ in
     pkgs.gsettings-desktop-schemas
     pkgs.quickshell
   ];
+
+  fonts = {
+    packages = with pkgs; [
+      noto-fonts
+      noto-fonts-cjk-sans
+      noto-fonts-cjk-serif
+      noto-fonts-color-emoji
+      stix-two
+      dejavu_fonts
+      symbola
+      unifont
+      unifont_upper
+    ];
+
+    fontconfig = {
+      enable = true;
+      defaultFonts = {
+        sansSerif = lib.mkAfter fallbackFonts;
+        serif = lib.mkAfter fallbackFonts;
+        monospace = lib.mkAfter fallbackFonts;
+      };
+      localConf = ''
+        <?xml version="1.0"?>
+        <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+        <fontconfig>
+          <match target="pattern">
+            <test name="charset" compare="contains">
+              <charset>
+                <int>0x25C9</int>
+              </charset>
+            </test>
+            <edit name="family" mode="prepend" binding="strong">
+              <string>DejaVu Sans</string>
+              <string>Symbola</string>
+            </edit>
+          </match>
+          <match target="pattern">
+            <test name="charset" compare="contains">
+              <charset>
+                <int>0x20DD</int>
+              </charset>
+            </test>
+            <edit name="family" mode="prepend" binding="strong">
+              <string>DejaVu Sans</string>
+              <string>Symbola</string>
+            </edit>
+          </match>
+        </fontconfig>
+      '';
+    };
+  };
 
   stylix = {
     enable = true;
@@ -68,39 +133,5 @@ in
   home-manager.users.moonburst = {
     home.file.".local/share/icons/Numix".source = "${inputs.moon-numix.packages.${pkgs.stdenv.hostPlatform.system}.default}/share/icons/Numix";
     home.file.".local/share/icons/Numix-Light".source = "${inputs.moon-numix.packages.${pkgs.stdenv.hostPlatform.system}.default}/share/icons/Numix-Light";
-
-    home.file."Projects/quickshell/Theme.qml".text = ''
-      import QtQuick
-
-      QtObject {
-          id: theme
-
-          // ============================================================================
-          // AUTOMATED STYLIX PALETTE INTERPOLATION (ONE PER LINE)
-          // ============================================================================
-          ${lib.concatStringsSep "\n          " (lib.mapAttrsToList (name: value: "readonly property color ${name}: \"${value}\"") colorScheme)}
-
-          // ============================================================================
-          // CONFIGURATION PROFILES
-          // ============================================================================
-          readonly property int globalFontSize: ${toString config.stylix.fonts.sizes.popups}
-          readonly property int globalHeaderSize: ${toString config.stylix.fonts.sizes.popups}
-
-          readonly property string fontFamily: "Fira Sans Condensed"
-
-          readonly property int defaultCardWidth: 420
-          readonly property int defaultCardHeight: 140
-          readonly property int defaultCardRadius: 10
-          readonly property int globalBorderWidth: 3
-          readonly property int globalPadding: 20
-          readonly property int slantWidth: 20
-
-          // CUSTOM BORDER COLOR SLOTS MAP TO LAUNCHER PANELS
-          readonly property color outerBorderColor: base03
-          readonly property color innerBorderColor: base05
-
-          function getGlobalTextColor(notification) { return base05 }
-      }
-    '';
   };
 }

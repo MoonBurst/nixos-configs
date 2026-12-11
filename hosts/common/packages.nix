@@ -24,7 +24,7 @@
     libnotify                   # Sending desktop notifications
     micro
     vlc
-    mpd
+#    mpd
     lua
     # --- Archives ---
     zip                         # Zip compression
@@ -67,7 +67,6 @@
     imagemagick
     qview                               # Minimalist, fast image viewer
     pavucontrol                         # PulseAudio/PipeWire volume mixer (essential for debugging mic/speakers)
-    cliphist
 
     sops
     age
@@ -77,12 +76,15 @@
     inputs.moon-numix.packages.${pkgs.stdenv.hostPlatform.system}.default
     pkgs.kitty.terminfo
     # --- Fonts ---
-    noto-fonts
-    noto-fonts-cjk-sans
-    noto-fonts-cjk-serif
-    symbola
-    unifont        # Ultimate BMP coverage
-    unifont_upper  # Ultimate SMP coverage
+noto-fonts
+noto-fonts-cjk-sans
+noto-fonts-cjk-serif
+noto-fonts-color-emoji
+stix-two
+dejavu_fonts
+symbola
+unifont
+unifont_upper
     vesktop
     tesseract
     kdePackages.kate

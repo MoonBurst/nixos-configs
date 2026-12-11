@@ -1,0 +1,125 @@
+{ config, pkgs, lib, unstablePkgs, ... }:
+
+let
+  registrationPath = "/run/discord-registration.yaml";
+  bridgeConfigPath = "/var/lib/mautrix-discord/bridge-config.yaml";
+  discordEnvPath = config.sops.templates."discord-env".path;
+
+in
+{
+  sops.secrets = {
+    "matrix_as_token" = { owner = "mautrix-discord"; };
+    "matrix_hs_token" = { owner = "mautrix-discord"; };
+    "discord_bot_token" = { owner = "mautrix-discord"; };
+  };
+
+  sops.templates."mautrix-discord-config" = {
+    path = bridgeConfigPath;
+    owner = "mautrix-discord";
+    content = ''
+      homeserver:
+        address: http://127.0.0.1:6167
+        domain: moonburst.net
+        verify_ssl: false
+      appservice:
+        address: http://127.0.0.1:29334
+        port: 29334
+        database:
+          type: postgres
+          uri: postgres:///mautrix-discord?host=/run/postgresql
+        id: discord-bridge
+        as_token: ${config.sops.placeholder.matrix_as_token}
+        hs_token: ${config.sops.placeholder.matrix_hs_token}
+        bot:
+          username: discordbot
+          displayname: Discord Bridge
+      bridge:
+        username_template: "discord_{{.}}"
+        displayname_template: "{{.DisplayName}}"
+        sync_with_custom_puppets: true
+        get_embeds: true
+        media_h_f_v: true
+        disable_discord_reply_mention: false
+        private_chat_portal_meta: true
+        double_puppet_server_map:
+          "moonburst.net": "http://127.0.0.1:6167"
+        # 0.7.x is the legacy bridge: this map holds the shared secret itself,
+        # not a path to it (login_shared_secret_file is a bridgev2 key and is
+        # silently ignored here).
+        login_shared_secret_map:
+          "moonburst.net": ${config.sops.placeholder.matrix_double_puppet_secret}
+        # End-to-bridge encryption has to stay off: turning it on makes the
+        # bridge log in as @discordbot:moonburst.net to create a crypto device,
+        # and that account is deactivated on the homeserver (M_USER_DEACTIVATED),
+        # which aborts startup. Reactivate the bot with
+        # `!admin users reactivate @discordbot:moonburst.net` first, then set
+        # these to true.
+        encryption:
+          allow: false
+          default: false
+        permissions:
+          "moonburst.net": "user"
+          "@moonburst:moonburst.net": "admin"
+      logging:
+        print_level: debug
+    '';
+  };
+
+  sops.templates."discord-env" = {
+    owner = "mautrix-discord";
+    content = ''
+      MAUTRIX_DISCORD_DISCORD_TOKEN=${config.sops.placeholder.discord_bot_token}
+      MATRIX_AS_TOKEN=${config.sops.placeholder.matrix_as_token}
+      MATRIX_HS_TOKEN=${config.sops.placeholder.matrix_hs_token}
+    '';
+  };
+
+  sops.templates."discord-registration.yaml" = {
+    path = registrationPath;
+    owner = "continuwuity";
+    content = ''
+      id: discord-bridge
+      as_token: ${config.sops.placeholder.matrix_as_token}
+      hs_token: ${config.sops.placeholder.matrix_hs_token}
+      namespaces:
+        users:
+          - exclusive: true
+            regex: "@discord_.*:moonburst.net"
+          - exclusive: true
+            regex: "@discordbot:moonburst.net"
+        aliases: [{ exclusive: true, regex: "#discord_.*:moonburst.net" }]
+      url: "http://127.0.0.1:29334"
+      sender_localpart: discordbot
+      rate_limited: true
+      de.sorunome.msc2409.push_ephemeral: true
+      receive_ephemeral: true
+    '';
+  };
+
+  # The bridge reads the sops-rendered config, not the module-generated one, so
+  # this is the only place its settings live.
+  services.mautrix-discord = {
+    enable = true;
+    package = unstablePkgs.mautrix-discord;
+    registerToSynapse = false;
+    environmentFile = discordEnvPath;
+    # Only here to satisfy the module's homeserver assertion: the bridge runs
+    # from the sops-rendered config, which repeats these two values.
+    settings.homeserver = {
+      address = "http://127.0.0.1:6167";
+      domain = "moonburst.net";
+    };
+  };
+
+  systemd.services.mautrix-discord = {
+    after = [ "postgresql.service" ];
+    serviceConfig = {
+      ExecStart = lib.mkForce "${unstablePkgs.mautrix-discord}/bin/mautrix-discord --config=${bridgeConfigPath}";
+      SupplementaryGroups = [ "continuwuity" "postgres" ];
+    };
+  };
+
+  systemd.tmpfiles.rules = [
+    "d /var/lib/mautrix-discord 0750 mautrix-discord mautrix-discord -"
+  ];
+}

@@ -55,8 +55,9 @@
   programs.appimage = {
     enable = true;
     binfmt = true;
-    package = pkgs.appimage-run.override { extraPkgs = p: [ p.libxshmfence ]; };
+    package = inputs.nixpkgs-unstable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.appimage-run.override { extraPkgs = p: [ p.libxshmfence ]; };
   };
+
 
   boot.kernel.sysctl = {
     "kernel.print_fatal_signals" = 0;

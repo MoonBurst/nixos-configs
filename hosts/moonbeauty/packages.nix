@@ -19,8 +19,9 @@ in
     unstable.dolphin-emu
     unstable.archipelago
     unstable.poptracker
-    unstable.quickshell
+    #unstable.quickshell
     inputs.sable.packages.${pkgs.stdenv.hostPlatform.system}.sable-desktop
+    inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.freebuff
 
     # --- Communication & Social ---
     jami

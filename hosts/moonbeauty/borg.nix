@@ -3,33 +3,41 @@
 let
   rcloneConfigPath = "/run/rclone/nextcloud.conf";
 
+  # NOTE: borg's default sh: pattern style does NOT let '*' cross '/'.
+  # Use '**/' to match at any depth (e.g. '/home/moonburst/.cache').
+  # The '*' → '**/' rewrites below were the root cause of the repo ballooning:
+  # with '*/' prefixes, borg silently matched nothing at the top level and
+  # backed up caches, node_modules, .local/share, .steam, etc. every run.
   baseExcludes = [
-    "*/.config/BraveSoftware"
-    "*/.config/vivaldi"
-    "*/.config/vesktop"
-    "*/.config/sops"
-    "*/.cache"
-    "*/.direnv"
+    "**/.config/BraveSoftware"
+    "**/.config/vivaldi"
+    "**/.config/vesktop"
+    "**/.config/sops"
+    "**/.cache"
+    "**/.direnv"
     "**/node_modules"
     "**/.cargo"
     "**/.rustup"
     "**/.gradle"
-    "*/.local/share"
-    "*/.steam"
-    "*/Games"
-    "*/.librewolf"
-    "*/.lmstudio"
-    "*/.var"
-    "*/Documents/image_gen"
-    "*/Projects"
-    "*/.Trash*"
+    "**/.local/share"
+    "**/.steam"
+    "**/Games"
+    "**/.librewolf"
+    "**/.lmstudio"
+    "**/.var"
+    "**/Documents/image_gen"
+    "**/Projects"
+    "**/.Trash*"
     "**/.tmp"
     "**/*.swp"
     "**/*.bak"
-    "*/stump_backup.tar.gz"
-    "*/soh-windows 2.zip"
+    "**/stump_backup.tar.gz"
+    "**/soh-windows 2.zip"
   ];
 
+  # For 'find -path', '*' DOES cross '/', so '**/' → '*/' is the correct
+  # translation. This keeps the progress-monitor count in sync with what borg
+  # actually ingests.
   toFindArg = pattern:
     let
       cleaned = lib.replaceStrings [ "**/" ] [ "*/" ] pattern;
@@ -84,7 +92,10 @@ in
       compression = "zstd,6";
       extraCreateArgs = "--stats --list --filter=AME --checkpoint-interval 300 --progress";
 
-      prune.keep = { daily = 7; weekly = 4; monthly = 6; };
+      # Tightened to match the manual prune that brought the repo from
+      # 111 GB → 75 GB dedup. Nextcloud quota is 100 GiB; looser retention
+      # will not fit.
+      prune.keep = { daily = 2; weekly = 1; monthly = 2; };
       extraPruneArgs = "--stats";
 
       exclude = baseExcludes;
@@ -102,7 +113,9 @@ in
       postHook = ''
         rm -f /dev/shm/borg-backup-total.txt
 
-        # Compact unused segments immediately after pruning
+        # Compact unused segments immediately after pruning.
+        # NOTE: do not add --stats here — borg compact does not accept it
+        # in this borg version (it's a prune-only flag).
         export BORG_PASSPHRASE=$(cat ${config.sops.secrets.borg_passphrase.path})
         ${pkgs.borgbackup}/bin/borg compact /mnt/main_backup || true
 
@@ -162,8 +175,13 @@ pass = $OBSCURED_PASS
 EOF
         chmod 600 ${rcloneConfigPath}
 
+        # --delete-before: purge stale remote files FIRST, then upload.
+        # Without it, a full remote quota causes the very first upload to
+        # fail with 507 Insufficient Storage, and rclone never reaches the
+        # delete phase that would have freed the space.
         rclone sync /mnt/main_backup NextCloud:/Backups/BorgRepo \
           --config ${rcloneConfigPath} \
+          --delete-before \
           --webdav-nextcloud-chunk-size 10M \
           --transfers 3 \
           --checkers 8 \
@@ -231,10 +249,21 @@ EOF
 
   # 3. Dedicated Helper Scripts for Quickshell
   environment.systemPackages = [
+    # Graceful pause: SIGTERM first (lets rclone abort chunked uploads cleanly
+    # so Nextcloud doesn't accumulate orphaned .uploads/<id>/ staging dirs
+    # that count against quota invisibly). SIGKILL is only a 5s fallback.
+    #
+    # The '[r]clone' bracket trick is essential: a plain `pkill -f 'rclone sync'`
+    # matches its own command line and kills itself before reaching rclone.
     (pkgs.writeShellScriptBin "game-sync-pause" ''
-      ${pkgs.systemd}/bin/systemctl kill -s SIGKILL sync-backup-to-nextcloud.service 2>/dev/null || true
       ${pkgs.systemd}/bin/systemctl stop sync-backup-to-nextcloud.service 2>/dev/null || true
-      ${pkgs.procps}/bin/pkill -9 -f 'rclone sync' 2>/dev/null || true
+      ${pkgs.coreutils}/bin/sleep 5
+      if ${pkgs.systemd}/bin/systemctl is-active --quiet sync-backup-to-nextcloud.service; then
+        ${pkgs.systemd}/bin/systemctl kill -s SIGKILL sync-backup-to-nextcloud.service 2>/dev/null || true
+      fi
+      ${pkgs.procps}/bin/pkill -TERM -f '[r]clone sync' 2>/dev/null || true
+      ${pkgs.coreutils}/bin/sleep 2
+      ${pkgs.procps}/bin/pkill -KILL -f '[r]clone sync' 2>/dev/null || true
       ${pkgs.systemd}/bin/systemctl reset-failed sync-backup-to-nextcloud.service 2>/dev/null || true
     '')
     (pkgs.writeShellScriptBin "game-sync-resume" ''
@@ -251,7 +280,7 @@ EOF
   ];
 
   # 4. Sudo Rules for Borg Backup Controls & Helpers
-security.sudo.extraRules = [
+  security.sudo.extraRules = [
     {
       users = [ "moonburst" ];
       commands = [

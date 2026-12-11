@@ -48,7 +48,12 @@
       inputs.nixpkgs.follows = "nixpkgs-unstable";
     };
 
+    dusklight = {
+      url = "git+https://github.com/TwilitRealm/dusklight?submodules=1";
+      flake = false;
+    };
 
+    llm-agents.url = "github:numtide/llm-agents.nix";
 
 
   };
