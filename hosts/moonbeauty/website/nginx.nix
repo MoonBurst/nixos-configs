@@ -137,6 +137,104 @@ let
     }
   '';
 
+  # Auth-page polish, kept out of the inline sub_filter body so nginx quoting
+  # stays sane and the script can be read on its own.
+  customSableJs = pkgs.writeText "custom-sable.js" ''
+    (function () {
+      "use strict";
+      if (window.__moonburstTheme) return;
+      window.__moonburstTheme = true;
+
+      var PORTAL = "https://moonburst.net/register";
+      var AUTH_UI = "form, [class*='AuthCard'], [class*='loginCard'], [class*='Login'], [class*='Register']";
+
+      function redirectAway() {
+        if (window.location.pathname.indexOf("/register") === 0) {
+          window.location.replace(PORTAL);
+          return true;
+        }
+        return false;
+      }
+
+      if (redirectAway()) return;
+
+      if (window.navigator && "serviceWorker" in navigator) {
+        navigator.serviceWorker.getRegistrations().then(function (regs) {
+          regs.forEach(function (reg) { reg.unregister(); });
+        });
+      }
+
+      function authScreen() {
+        return document.querySelector(AUTH_UI);
+      }
+
+      function hide(el) {
+        if (el && el.style.display !== "none") {
+          el.style.setProperty("display", "none", "important");
+        }
+      }
+
+      function sweep(root) {
+        var auth = authScreen();
+        if (!auth || !root.querySelectorAll) return;
+
+        auth.querySelectorAll("button, a, p, h4, div, span").forEach(function (el) {
+          if (el.childElementCount > 4) return;
+          var text = (el.textContent || "").trim();
+          if (!text || text.length > 60) return;
+          var drop =
+            text.indexOf("Single sign-on") !== -1 ||
+            text.indexOf("Could not register") !== -1 ||
+            text.indexOf("Continue with ") === 0 ||
+            text === "OR";
+          if (drop) hide(el.closest("button, a, div, section") || el);
+        });
+
+        if (!document.getElementById("moonburst-recovery")) {
+          var box = document.createElement("div");
+          box.id = "moonburst-recovery";
+          box.style.cssText = "text-align:center;margin-top:10px;";
+          var link = document.createElement("a");
+          link.href = PORTAL + "?tab=recovery";
+          link.style.cssText = "color:#FABD2F;font-size:13px;text-decoration:none;";
+          link.textContent = "Forgot Password? Recover Account";
+          box.appendChild(link);
+          auth.parentNode.appendChild(box);
+        }
+      }
+
+      var scheduled = false;
+      function schedule() {
+        if (scheduled) return;
+        scheduled = true;
+        window.requestAnimationFrame(function () {
+          scheduled = false;
+          sweep(document);
+        });
+      }
+
+      new MutationObserver(schedule).observe(document.documentElement, {
+        childList: true,
+        subtree: true
+      });
+      schedule();
+
+      window.addEventListener("popstate", function () {
+        redirectAway();
+        schedule();
+      });
+      ["pushState", "replaceState"].forEach(function (name) {
+        var original = history[name];
+        history[name] = function () {
+          var out = original.apply(this, arguments);
+          redirectAway();
+          schedule();
+          return out;
+        };
+      });
+    })();
+  '';
+
 in
 {
   sops.secrets."cloudflare_token" = { owner = "continuwuity"; };
@@ -165,6 +263,7 @@ in
 
   services.nginx.virtualHosts."moonburst.net" = {
     listen = defaultListen;
+    serverAliases = [ "www.moonburst.net" ];
 
     extraConfig = ''
       # Keep in step with continuwuity's global.max_request_size (800 MB).
@@ -200,7 +299,7 @@ in
       '';
 
       # Strip SSO from login endpoint
-      "~* ^/_matrix/client/(v3|r0)/login" = {
+      "~* ^/_matrix/client/(v3|r0)/login$" = {
         proxyPass = "http://127.0.0.1:6167";
         proxyWebsockets = true;
         extraConfig = ''
@@ -216,7 +315,7 @@ in
       };
 
       # Strip SSO from register endpoint
-      "~* ^/_matrix/client/(v3|r0)/register" = {
+      "~* ^/_matrix/client/(v3|r0)/register$" = {
         proxyPass = "http://127.0.0.1:6167";
         proxyWebsockets = true;
         extraConfig = ''
@@ -226,8 +325,48 @@ in
             add_header Access-Control-Allow-Origin *;
             add_header Access-Control-Allow-Methods "GET, POST, OPTIONS";
             add_header Access-Control-Allow-Headers "*";
-            return 200 '{"flows":[{"stages":["m.login.dummy"]}]}';
+            # Only the flow the homeserver actually enforces: advertising
+            # m.login.dummy sent clients into a registration that cannot succeed.
+            return 200 '{"flows":[{"stages":["m.login.registration_token"]}]}';
           }
+        '';
+      };
+
+      # continuwuity hands out a 3PID email session with no auth at all, so an
+      # anonymous caller can make the homeserver post validation mail to any
+      # address. Demand a bearer token at the edge; the portal talks to
+      # 127.0.0.1:6167 directly and always sends the user's own token.
+      "~* ^/_matrix/client/(v3|r0)/account/3pid/email/requestToken$" = {
+        proxyPass = "http://127.0.0.1:6167";
+        proxyWebsockets = true;
+        extraConfig = ''
+          # CORS preflight carries no Authorization header, so answer it here
+          # rather than rejecting it; only the real POST is gated.
+          if ($request_method = OPTIONS) {
+            add_header Access-Control-Allow-Origin *;
+            add_header Access-Control-Allow-Methods "GET, POST, PUT, DELETE, OPTIONS";
+            add_header Access-Control-Allow-Headers "Authorization, Content-Type";
+            add_header Access-Control-Max-Age 86400;
+            add_header Content-Type text/plain;
+            return 204;
+          }
+          if ($http_authorization = "") {
+            add_header Content-Type application/json;
+            add_header Access-Control-Allow-Origin *;
+            return 401 '{"errcode":"M_MISSING_TOKEN","error":"Authentication required."}';
+          }
+          ${matrixProxyConfig}
+        '';
+      };
+
+      # continuwuity's built-in pages: email validation links and the
+      # self-service password reset form live here.
+      "/_continuwuity/" = {
+        proxyPass = "http://127.0.0.1:6167";
+        proxyWebsockets = true;
+        extraConfig = ''
+          ${matrixProxyConfig}
+          proxy_buffering off;
         '';
       };
 
@@ -263,6 +402,14 @@ in
 
     locations = {
       # Serve custom Moon Burst theme
+      "= /custom-sable.js" = {
+        alias = "${customSableJs}";
+        extraConfig = ''
+          default_type application/javascript;
+          add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        '';
+      };
+
       "= /custom-sable.css" = {
         alias = "${customSableCss}";
         extraConfig = ''
@@ -306,7 +453,7 @@ in
           proxy_hide_header Content-Security-Policy;
           proxy_set_header Accept-Encoding "";
           sub_filter_once off;
-          sub_filter '</head>' '<link rel="stylesheet" href="/custom-sable.css?v=2026_moonburst"><script>(function(){if("serviceWorker" in navigator){navigator.serviceWorker.getRegistrations().then(function(regs){for(var r of regs)r.unregister();});}function chk(){if(window.location.pathname.indexOf("/register")!==-1){window.location.href="https://moonburst.net/register";}}window.addEventListener("popstate",chk);var p=history.pushState;history.pushState=function(){p.apply(this,arguments);chk();};var rep=history.replaceState;history.replaceState=function(){rep.apply(this,arguments);chk();};document.addEventListener("click",function(e){var t=e.target.closest("a, button, span, div");if(t){var txt=(t.innerText||t.textContent||"").trim().toLowerCase();if(txt==="register"||txt.indexOf("account? register")!==-1){e.preventDefault();e.stopPropagation();window.location.href="https://moonburst.net/register";}}},true);function purgeSSO(){chk();document.querySelectorAll("button, div, span, p, h4").forEach(function(el){var txt=(el.innerText||el.textContent||"").trim();if(txt.indexOf("Single sign-on")!==-1||txt.indexOf("Could not register")!==-1){var b1=el.closest("div")||el;if(b1)b1.remove();}if(txt.indexOf("Continue with ")===0){var b2=el.closest("button")||el;if(b2)b2.remove();}if(txt==="OR"){var b3=el.closest("div")||el;if(b3)b3.remove();}if((txt==="Register"||txt.indexOf("account? Register")!==-1)&&!document.getElementById("sable-recover-link")){var rec=document.createElement("div");rec.id="sable-recover-link";rec.style="text-align:center;margin-top:10px;";var a=document.createElement("a");a.href="https://moonburst.net/register?tab=recovery";a.style="color:#FABD2F;font-size:13px;text-decoration:none;";a.textContent="Forgot Password? Recover Account →";rec.appendChild(a);el.parentNode.appendChild(rec);}});}setInterval(purgeSSO,25);purgeSSO();})();</script></head>';
+          sub_filter '</head>' '<link rel="stylesheet" href="/custom-sable.css?v=2026_moonburst"><script src="/custom-sable.js?v=20261212"></script></head>';
         '';
         proxyWebsockets = true;
       };

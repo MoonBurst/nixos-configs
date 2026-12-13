@@ -2,78 +2,130 @@
 
 let
   registerPort = 8089;
-  pythonWithArgon = pkgs.python3.withPackages (ps: [ ps.argon2-cffi ]);
 
-  serverScript = pkgs.writeScriptBin "matrix-register-server" ''#!${pythonWithArgon}/bin/python3
+  serverScript = pkgs.writeScriptBin "matrix-register-server" ''#!${pkgs.python3}/bin/python3
 import os
 import json
 import sqlite3
 import secrets
-import smtplib
+import threading
 import time
-from email.message import EmailMessage
 import urllib.request
 import urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from argon2 import PasswordHasher
 
 ABS_DB = "/var/lib/audiobookshelf/config/absdatabase.sqlite"
-CONDUIT_DB = "/var/lib/continuwuity/conduit.db"
 EMAILS_FILE = "/var/lib/continuwuity/user_recovery_emails.json"
 
-RECOVERY_CODES = {}
-ph = PasswordHasher()
+# The homeserver owns passwords and email addresses. The portal never touches
+# the database: registration links the address as a verified third-party ID
+# and resets run through continuwuity's own email flow.
+MATRIX = "http://127.0.0.1:6167/_matrix/client/v3"
+SERVER_NAME = "moonburst.net"
 
-def get_secret(path):
+RECOVERY_COOLDOWN = 60
+LINK_COOLDOWN = 60
+RECOVERY_TTL = 3600
+PENDING_TTL = 3600
+MAX_BODY_BYTES = 16 * 1024
+MAX_PENDING = 200
+EMAILS_LOCK = threading.Lock()
+PENDING_LOCK = threading.Lock()
+# Registration email verification, keyed by an opaque id handed to the page.
+LINK_PENDING = {}
+# Password reset sessions, keyed by username.
+RESET_PENDING = {}
+# Last self-service email-link request per username, for the cooldown.
+LINK_REQUESTS = {}
+
+def matrix_call(path, payload, token=None, timeout=15):
+    req = urllib.request.Request(
+        MATRIX + path,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read().decode("utf-8")
+        return json.loads(body) if body else {}
+
+def matrix_get(path, token, timeout=15):
+    req = urllib.request.Request(
+        MATRIX + path, headers={"Authorization": "Bearer " + token}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read().decode("utf-8")
+        return json.loads(body) if body else {}
+
+def account_emails(access_token):
+    # Addresses this account has already verified. Element (and anything else
+    # talking to the homeserver directly) binds them without ever telling the
+    # portal, so the portal adopts them instead of asking for a second round
+    # trip. An unreachable or unknown response just means "nothing to adopt".
     try:
-        if os.path.exists(path):
-            with open(path, "r") as f:
-                return f.read().strip()
-    except Exception as e:
-        print(f"Warning: Could not read secret {path}: {e}")
-    return None
+        data = matrix_get("/account/3pid", access_token)
+    except Exception:
+        return set()
+    return {
+        str(t.get("address", "")).lower()
+        for t in data.get("threepids") or []
+        if t.get("medium") == "email" and t.get("address")
+    }
 
-GMAIL_USER = get_secret("${config.sops.secrets.gmail_address_website.path}")
-GMAIL_PASS = get_secret("${config.sops.secrets.gmail_code_website.path}")
-
-def send_recovery_email(to_email, username, code):
-    if not GMAIL_PASS:
-        print("Error: GMAIL_PASS secret not found.")
-        return False
+def matrix_errcode(err):
     try:
-        msg = EmailMessage()
-        msg["Subject"] = "Moon Burst - Account Recovery Code"
-        msg["From"] = GMAIL_USER
-        msg["To"] = to_email
-        msg.set_content(f"""Hello {username},
+        return json.loads(err.read().decode("utf-8")).get("errcode", "")
+    except Exception:
+        return ""
 
-You requested a password reset for your Moon Burst Matrix and Audiobooks account.
+def mask_email(address):
+    local, _, domain = address.partition("@")
+    return (local[:2] or local) + "****@" + domain
 
-Your 6-digit recovery code is:
+def matrix_login(username, password):
+    # Linking an address on an existing account needs a token for that account.
+    # Requiring the password here is also the only auth check the portal does.
+    data = matrix_call("/login", {
+        "type": "m.login.password",
+        "identifier": {"type": "m.id.user", "user": username},
+        "password": password,
+        "initial_device_display_name": "Moon Burst portal",
+    })
+    token = data.get("access_token", "")
+    if not token:
+        raise RuntimeError("homeserver did not return an access token")
+    return token
 
-    {code}
-
-This code will expire in 15 minutes. If you did not request this, please ignore this email.
-""")
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-            server.login(GMAIL_USER, GMAIL_PASS)
-            server.send_message(msg)
-        return True
-    except Exception as e:
-        print("SMTP Error:", e)
-        return False
+def prune_pending():
+    now = time.time()
+    with PENDING_LOCK:
+        for table in (LINK_PENDING, RESET_PENDING):
+            for key in [k for k, v in table.items() if v["expires"] < now]:
+                table.pop(key, None)
+        for table in (LINK_PENDING, RESET_PENDING):
+            while len(table) > MAX_PENDING:
+                table.pop(next(iter(table)))
 
 def save_user_email(username, email):
-    data = {}
-    if os.path.exists(EMAILS_FILE):
+    # Read-modify-write under a lock and swap the file in atomically: the
+    # server is threaded, and two registrations at once must not lose an entry.
+    with EMAILS_LOCK:
+        data = {}
+        if os.path.exists(EMAILS_FILE):
+            try:
+                with open(EMAILS_FILE, "r") as f: data = json.load(f)
+            except Exception: data = {}
+        data[username.lower()] = email
+        tmp = EMAILS_FILE + ".tmp"
         try:
-            with open(EMAILS_FILE, "r") as f: data = json.load(f)
-        except Exception: data = {}
-    data[username.lower()] = email
-    try:
-        with open(EMAILS_FILE, "w") as f: json.dump(data, f)
-    except Exception as e:
-        print("Error saving email:", e)
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, EMAILS_FILE)
+        except Exception as e:
+            print("Error saving email:", e)
 
 def get_user_email(username):
     if os.path.exists(EMAILS_FILE):
@@ -83,20 +135,50 @@ def get_user_email(username):
         except Exception: pass
     return None
 
-def reset_matrix_password(username, new_password):
-    try:
-        hashed = ph.hash(new_password)
-        conn = sqlite3.connect(CONDUIT_DB)
-        cur = conn.cursor()
-        key = f"@{username}:moonburst.net".encode("utf-8")
-        cur.execute("UPDATE userid_password SET value = ? WHERE key = ?", (hashed.encode("utf-8"), key))
-        conn.commit()
-        conn.close()
-        print(f"Matrix password reset for {username}")
-        return True
-    except Exception as e:
-        print("Matrix password reset error:", e)
-        return False
+def delete_user_email(username):
+    # Drop an entry the homeserver does not agree with. Older portal versions
+    # recorded the address a user typed at registration without ever binding
+    # it as a 3PID, which left resets that could never be sent.
+    key = username.lower()
+    with EMAILS_LOCK:
+        if not os.path.exists(EMAILS_FILE): return
+        try:
+            with open(EMAILS_FILE, "r") as f: data = json.load(f)
+        except Exception: return
+        if key not in data: return
+        data.pop(key, None)
+        tmp = EMAILS_FILE + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, EMAILS_FILE)
+        except Exception as e:
+            print("Error pruning email:", e)
+
+def start_email_link(access_token, email):
+    client_secret = secrets.token_hex(16)
+    data = matrix_call(
+        "/account/3pid/email/requestToken",
+        {"client_secret": client_secret, "email": email, "send_attempt": 1},
+        token=access_token,
+    )
+    sid = data.get("sid", "")
+    if not sid:
+        raise RuntimeError("homeserver did not return a session id")
+    return sid, client_secret
+
+def request_password_reset(email):
+    client_secret = secrets.token_hex(16)
+    data = matrix_call(
+        "/account/password/email/requestToken",
+        {"client_secret": client_secret, "email": email, "send_attempt": 1},
+    )
+    sid = data.get("sid", "")
+    if not sid:
+        raise RuntimeError("homeserver did not return a session id")
+    return sid, client_secret
 
 def get_audiobookshelf_token():
     try:
@@ -240,8 +322,8 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
 
       <div class="field-group">
-        <label for="email">Recovery Email <span style="font-size:12px; font-weight:normal; opacity:0.8;">(optional, for password resets)</span></label>
-        <input type="email" id="email" placeholder="alice@gmail.com" autocomplete="email" />
+        <label for="email">Recovery Email <span style="font-size:12px; font-weight:normal; opacity:0.8;">(needed for password resets)</span></label>
+        <input type="email" id="email" placeholder="alice@gmail.com" autocomplete="email" required />
       </div>
 
       <div class="field-group">
@@ -254,9 +336,26 @@ HTML_PAGE = """<!DOCTYPE html>
       <div style="text-align: center; margin-top: 6px;">
         <a href="https://matrix.moonburst.net" class="secondary-link">Already have an account? Log in here →</a>
       </div>
+
+      <div style="text-align: center; margin-top: 6px;">
+        <a onclick="showLinkForm()" class="secondary-link">Set or change my recovery email →</a>
+      </div>
     </form>
 
-    <!-- RECOVERY STEP 1: REQUEST CODE -->
+    <!-- REGISTRATION STEP 2: VERIFY EMAIL -->
+    <form id="reg-verify-form" onsubmit="handleLinkEmail(event)" style="display: none; flex-direction: column; gap: 14px;">
+      <p id="reg-verify-text" class="subtitle"></p>
+      <div class="field-group">
+        <label for="reg-verify-password">Password</label>
+        <input type="password" id="reg-verify-password" placeholder="••••••••••••" autocomplete="current-password" required />
+      </div>
+      <button type="submit" id="reg-verify-btn" class="btn">✅ Finish Linking Email</button>
+      <div style="text-align: center; margin-top: 6px;">
+        <a onclick="handleResendLink(event)" class="secondary-link">Resend verification email</a>
+      </div>
+    </form>
+
+    <!-- RECOVERY STEP 1: REQUEST LINK -->
     <form id="rec-req-form" onsubmit="handleRequestCode(event)" style="display: none; flex-direction: column; gap: 14px;">
       <div class="field-group">
         <label for="rec-username">Your Matrix Username</label>
@@ -266,14 +365,48 @@ HTML_PAGE = """<!DOCTYPE html>
       <div style="text-align: center; margin-top: 6px;">
         <a onclick="switchTab('reg')" class="secondary-link">Back to registration</a>
       </div>
+      <div style="text-align: center;">
+        <a onclick="showLinkForm()" class="secondary-link">Set or change my recovery email →</a>
+      </div>
     </form>
 
-    <!-- RECOVERY STEP 2: ENTER CODE & NEW PASSWORD -->
-    <form id="rec-verify-form" onsubmit="handleVerifyReset(event)" style="display: none; flex-direction: column; gap: 14px;">
+    <!-- LINK STEP 1: ADD OR CHANGE THE RECOVERY EMAIL ON AN EXISTING ACCOUNT -->
+    <form id="link-form" onsubmit="handleStartLink(event)" style="display: none; flex-direction: column; gap: 14px;">
+      <p class="subtitle">Add or change the email used for password resets. Your current password is required.</p>
       <div class="field-group">
-        <label for="rec-code">6-Digit Code (Sent to your email)</label>
-        <input type="text" id="rec-code" placeholder="123456" required />
+        <label for="link-username">Matrix Username</label>
+        <input type="text" id="link-username" placeholder="e.g. alice" autocomplete="username" required />
       </div>
+      <div class="field-group">
+        <label for="link-password">Current Password</label>
+        <input type="password" id="link-password" placeholder="••••••••••••" autocomplete="current-password" required />
+      </div>
+      <div class="field-group">
+        <label for="link-email">Recovery Email</label>
+        <input type="email" id="link-email" placeholder="alice@gmail.com" autocomplete="email" required />
+      </div>
+      <button type="submit" id="link-start-btn" class="btn">📧 Send Verification Link</button>
+      <div style="text-align: center; margin-top: 6px;">
+        <a onclick="switchTab('rec')" class="secondary-link">Back to password reset</a>
+      </div>
+    </form>
+
+    <!-- LINK STEP 2: CONFIRM AFTER CLICKING THE EMAILED LINK -->
+    <form id="link-verify-form" onsubmit="handleFinishLink(event)" style="display: none; flex-direction: column; gap: 14px;">
+      <p id="link-verify-text" class="subtitle"></p>
+      <div class="field-group">
+        <label for="link-verify-password">Current Password</label>
+        <input type="password" id="link-verify-password" placeholder="••••••••••••" autocomplete="current-password" required />
+      </div>
+      <button type="submit" id="link-finish-btn" class="btn">✅ Finish Linking Email</button>
+      <div style="text-align: center; margin-top: 6px;">
+        <a onclick="handleResendLink(event)" class="secondary-link">Resend verification email</a>
+      </div>
+    </form>
+
+    <!-- RECOVERY STEP 2: NEW PASSWORD AFTER CLICKING THE EMAILED LINK -->
+    <form id="rec-verify-form" onsubmit="handleVerifyReset(event)" style="display: none; flex-direction: column; gap: 14px;">
+      <p class="subtitle">Open the reset link we just emailed you, then choose a new password here.</p>
       <div class="field-group">
         <label for="rec-new-password">New Password</label>
         <input type="password" id="rec-new-password" placeholder="••••••••••••" required />
@@ -289,6 +422,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <script>
     let activeRecoveryUser = "";
+    let pendingLinkId = "";
 
     function switchTab(tab) {
       document.getElementById("error-box").style.display = "none";
@@ -299,17 +433,38 @@ HTML_PAGE = """<!DOCTYPE html>
         document.getElementById("tab-reg").classList.add("active");
         document.getElementById("tab-rec").classList.remove("active");
         document.getElementById("reg-form").style.display = "flex";
+        document.getElementById("reg-verify-form").style.display = "none";
         document.getElementById("rec-req-form").style.display = "none";
         document.getElementById("rec-verify-form").style.display = "none";
+        document.getElementById("link-form").style.display = "none";
+        document.getElementById("link-verify-form").style.display = "none";
         document.getElementById("page-subtitle").textContent = "Matrix Chat & Audiobooks Registration";
       } else {
         document.getElementById("tab-rec").classList.add("active");
         document.getElementById("tab-reg").classList.remove("active");
         document.getElementById("reg-form").style.display = "none";
+        document.getElementById("reg-verify-form").style.display = "none";
         document.getElementById("rec-req-form").style.display = "flex";
         document.getElementById("rec-verify-form").style.display = "none";
+        document.getElementById("link-form").style.display = "none";
+        document.getElementById("link-verify-form").style.display = "none";
         document.getElementById("page-subtitle").textContent = "Reset Account Password";
       }
+    }
+
+    function showLinkForm() {
+      document.getElementById("error-box").style.display = "none";
+      document.getElementById("success-box").style.display = "none";
+      document.getElementById("success-actions").style.display = "none";
+      document.getElementById("reg-form").style.display = "none";
+      document.getElementById("reg-verify-form").style.display = "none";
+      document.getElementById("rec-req-form").style.display = "none";
+      document.getElementById("rec-verify-form").style.display = "none";
+      document.getElementById("link-form").style.display = "flex";
+      document.getElementById("link-verify-form").style.display = "none";
+      document.getElementById("tab-rec").classList.add("active");
+      document.getElementById("tab-reg").classList.remove("active");
+      document.getElementById("page-subtitle").textContent = "Recovery Email";
     }
 
     if (window.location.search.includes("tab=recovery")) {
@@ -346,9 +501,19 @@ HTML_PAGE = """<!DOCTYPE html>
         const data = await res.json();
         if (res.ok && data.success) {
           document.getElementById("reg-form").style.display = "none";
-          succBox.innerHTML = "🎉 Account <strong>" + data.user_id + "</strong> ready for Matrix & Audiobooks!";
-          succBox.style.display = "block";
-          document.getElementById("success-actions").style.display = "flex";
+          if (data.email_pending) {
+            pendingLinkId = data.pending_id;
+            document.getElementById("reg-verify-text").textContent =
+              "We emailed a verification link to " + data.masked_email +
+              ". Open it, then enter your password here to finish linking your email (needed for password resets).";
+            document.getElementById("reg-verify-form").style.display = "flex";
+            succBox.innerHTML = "🎉 Account <strong>" + data.user_id + "</strong> created. One more step: verify your email.";
+            succBox.style.display = "block";
+          } else {
+            succBox.innerHTML = "🎉 Account <strong>" + data.user_id + "</strong> ready for Matrix & Audiobooks!";
+            succBox.style.display = "block";
+            document.getElementById("success-actions").style.display = "flex";
+          }
         } else {
           errBox.textContent = data.error || "Registration failed. Check your token.";
           errBox.style.display = "block";
@@ -358,6 +523,144 @@ HTML_PAGE = """<!DOCTYPE html>
         errBox.textContent = "Network error connecting to registration service.";
         errBox.style.display = "block";
         btn.disabled = false; btn.textContent = "✨ Create / Sync Account";
+      }
+    }
+
+    async function handleLinkEmail(e) {
+      e.preventDefault();
+      const errBox = document.getElementById("error-box");
+      const succBox = document.getElementById("success-box");
+      const btn = document.getElementById("reg-verify-btn");
+      errBox.style.display = "none"; succBox.style.display = "none";
+
+      const password = document.getElementById("reg-verify-password").value;
+      btn.disabled = true; btn.textContent = "Linking email...";
+      try {
+        const res = await fetch("/api/register/link", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pending_id: pendingLinkId, password })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          document.getElementById("reg-verify-form").style.display = "none";
+          succBox.innerHTML = "✅ Email verified. Account ready for Matrix & Audiobooks!";
+          succBox.style.display = "block";
+          document.getElementById("success-actions").style.display = "flex";
+        } else {
+          errBox.textContent = data.error || "Could not verify your email.";
+          errBox.style.display = "block";
+          btn.disabled = false; btn.textContent = "✅ Finish Linking Email";
+        }
+      } catch (err) {
+        errBox.textContent = "Network error connecting to the portal.";
+        errBox.style.display = "block";
+        btn.disabled = false; btn.textContent = "✅ Finish Linking Email";
+      }
+    }
+
+    async function handleResendLink(e) {
+      e.preventDefault();
+      const errBox = document.getElementById("error-box");
+      const succBox = document.getElementById("success-box");
+      errBox.style.display = "none"; succBox.style.display = "none";
+      try {
+        const res = await fetch("/api/register/resend", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pending_id: pendingLinkId })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          succBox.textContent = data.message || "Verification link resent.";
+          succBox.style.display = "block";
+        } else {
+          errBox.textContent = data.error || "Could not resend the link.";
+          errBox.style.display = "block";
+        }
+      } catch (err) {
+        errBox.textContent = "Network error connecting to the portal.";
+        errBox.style.display = "block";
+      }
+    }
+
+    async function handleStartLink(e) {
+      e.preventDefault();
+      const errBox = document.getElementById("error-box");
+      const succBox = document.getElementById("success-box");
+      const btn = document.getElementById("link-start-btn");
+      errBox.style.display = "none"; succBox.style.display = "none";
+
+      let username = document.getElementById("link-username").value.trim().toLowerCase();
+      if (username.startsWith("@")) username = username.substring(1);
+      if (username.includes(":")) username = username.split(":")[0];
+      const password = document.getElementById("link-password").value;
+      const email = document.getElementById("link-email").value.trim();
+
+      btn.disabled = true; btn.textContent = "Sending link...";
+      try {
+        const res = await fetch("/api/link/start", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password, email })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          if (data.already_linked) {
+            document.getElementById("link-password").value = "";
+            document.getElementById("link-form").style.display = "none";
+            succBox.textContent = data.message || "Recovery email connected.";
+            succBox.style.display = "block";
+            document.getElementById("success-actions").style.display = "flex";
+            return;
+          }
+          pendingLinkId = data.pending_id;
+          document.getElementById("link-password").value = "";
+          document.getElementById("link-form").style.display = "none";
+          document.getElementById("link-verify-text").textContent =
+            "We emailed a verification link to " + data.masked_email +
+            ". Open it, then enter your current password here to finish linking your recovery email.";
+          document.getElementById("link-verify-form").style.display = "flex";
+          succBox.textContent = data.message || "Verification link sent.";
+          succBox.style.display = "block";
+        } else {
+          errBox.textContent = data.error || "Could not start linking that email.";
+          errBox.style.display = "block";
+          btn.disabled = false; btn.textContent = "📧 Send Verification Link";
+        }
+      } catch (err) {
+        errBox.textContent = "Network error connecting to the portal.";
+        errBox.style.display = "block";
+        btn.disabled = false; btn.textContent = "📧 Send Verification Link";
+      }
+    }
+
+    async function handleFinishLink(e) {
+      e.preventDefault();
+      const errBox = document.getElementById("error-box");
+      const succBox = document.getElementById("success-box");
+      const btn = document.getElementById("link-finish-btn");
+      errBox.style.display = "none"; succBox.style.display = "none";
+
+      const password = document.getElementById("link-verify-password").value;
+      btn.disabled = true; btn.textContent = "Linking email...";
+      try {
+        const res = await fetch("/api/register/link", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pending_id: pendingLinkId, password })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          document.getElementById("link-verify-form").style.display = "none";
+          succBox.innerHTML = "✅ Recovery email verified. You can now reset your password by email.";
+          succBox.style.display = "block";
+          document.getElementById("success-actions").style.display = "flex";
+        } else {
+          errBox.textContent = data.error || "Could not link your email.";
+          errBox.style.display = "block";
+          btn.disabled = false; btn.textContent = "✅ Finish Linking Email";
+        }
+      } catch (err) {
+        errBox.textContent = "Network error connecting to the portal.";
+        errBox.style.display = "block";
+        btn.disabled = false; btn.textContent = "✅ Finish Linking Email";
       }
     }
 
@@ -404,14 +707,13 @@ HTML_PAGE = """<!DOCTYPE html>
       const btn = document.getElementById("rec-submit-btn");
       errBox.style.display = "none"; succBox.style.display = "none";
 
-      const code = document.getElementById("rec-code").value.trim();
       const new_password = document.getElementById("rec-new-password").value;
 
       btn.disabled = true; btn.textContent = "Resetting password...";
       try {
-        const res = await fetch("/api/recovery/verify", {
+        const res = await fetch("/api/recovery/complete", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username: activeRecoveryUser, code, new_password })
+          body: JSON.stringify({ username: activeRecoveryUser, new_password })
         });
         const data = await res.json();
         if (res.ok && data.success) {
@@ -449,64 +751,268 @@ class RegisterHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
-    def do_POST(self):
-        content_len = int(self.headers.get("Content-Length", 0))
-        post_body = self.rfile.read(content_len).decode("utf-8")
-        req_data = json.loads(post_body) if post_body else {}
+    def _json(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
-        # 1. Recovery: Request Code
+    def do_POST(self):
+        try:
+            content_len = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            content_len = 0
+        if content_len > MAX_BODY_BYTES:
+            self._json(413, {"success": False, "error": "Request body too large."})
+            return
+        try:
+            post_body = self.rfile.read(content_len).decode("utf-8") if content_len else ""
+            req_data = json.loads(post_body) if post_body else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._json(400, {"success": False, "error": "Invalid JSON body."})
+            return
+
+        # 1. Recovery: ask continuwuity to email its own reset link
         if self.path.endswith("/recovery/request"):
             username = req_data.get("username", "").strip().lower()
             email = get_user_email(username)
+            # Answer the same way whether or not the account exists, so this
+            # endpoint cannot be used to enumerate registered usernames.
+            generic = {"success": True, "message": "If a recovery email is on file, a reset link has been sent."}
             if not email:
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"success": False, "error": f"No recovery email on file for '{username}'. Please ask the admin."}).encode())
+                self._json(200, generic)
                 return
-            
-            code = f"{secrets.randbelow(900000) + 100000}"
-            RECOVERY_CODES[username] = { "code": code, "expires": time.time() + 900, "email": email }
-            
-            sent = send_recovery_email(email, username, code)
-            if sent:
-                masked_email = email[:2] + "****@" + email.split("@")[-1]
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"success": True, "message": f"Verification code sent to {masked_email}!"}).encode())
-            else:
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"success": False, "error": "Failed to send email via SMTP server."}).encode())
+            now = time.time()
+            record = RESET_PENDING.get(username)
+            if record and now - record.get("sent", 0) < RECOVERY_COOLDOWN:
+                self._json(429, {"success": False, "error": "Please wait a minute before requesting another link."})
+                return
+            prune_pending()
+            try:
+                sid, client_secret = request_password_reset(email)
+            except urllib.error.HTTPError as e:
+                code = matrix_errcode(e)
+                if code == "M_THREEPID_NOT_FOUND":
+                    # The stored address is not a validated 3PID on the homeserver,
+                    # so no reset can ever be sent to it: forget it and answer
+                    # exactly like an unknown account would.
+                    delete_user_email(username)
+                    self._json(200, generic)
+                else:
+                    print("Password reset request failed:", e.code, code, flush=True)
+                    self._json(500, {"success": False, "error": "Could not start the reset. Please try again later."})
+                return
+            except Exception as e:
+                print("Password reset request error:", e, flush=True)
+                self._json(500, {"success": False, "error": "Could not reach the homeserver."})
+                return
+            with PENDING_LOCK:
+                RESET_PENDING[username] = {
+                    "sid": sid, "client_secret": client_secret, "email": email,
+                    "sent": now, "expires": now + RECOVERY_TTL,
+                }
+            self._json(200, {"success": True, "message": f"Reset link sent to {mask_email(email)}. Open the link, then set a new password here."})
             return
 
-        # 2. Recovery: Verify Code & Update Password
-        if self.path.endswith("/recovery/verify"):
+        # 2. Recovery: set the password once the emailed link has been opened
+        if self.path.endswith("/recovery/complete"):
             username = req_data.get("username", "").strip().lower()
-            code = req_data.get("code", "").strip()
             new_password = req_data.get("new_password", "")
-            
-            record = RECOVERY_CODES.get(username)
-            if not record or record["code"] != code or time.time() > record["expires"]:
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"success": False, "error": "Invalid or expired recovery code."}).encode())
+            with PENDING_LOCK:
+                record = RESET_PENDING.get(username)
+            if not record or time.time() > record["expires"]:
+                self._json(400, {"success": False, "error": "Request a reset link first."})
                 return
-            
-            reset_matrix_password(username, new_password)
-            reset_audiobookshelf_password(username, new_password)
-            del RECOVERY_CODES[username]
-
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"success": True}).encode())
+            if len(new_password) < 8:
+                self._json(400, {"success": False, "error": "Please use at least 8 characters."})
+                return
+            try:
+                matrix_call(
+                    "/account/password",
+                    {
+                        "new_password": new_password,
+                        "logout_devices": False,
+                        "auth": {
+                            "type": "m.login.email.identity",
+                            "threepid_creds": {"sid": record["sid"], "client_secret": record["client_secret"]},
+                        },
+                    },
+                )
+            except urllib.error.HTTPError as e:
+                code = matrix_errcode(e)
+                if e.code in (401, 403) or code in ("M_UNAUTHORIZED", "M_FORBIDDEN", "M_THREEPID_AUTH_FAILED"):
+                    self._json(400, {"success": False, "error": "Open the reset link we emailed you first, then try again."})
+                else:
+                    print("Matrix password reset failed:", e.code, code, flush=True)
+                    self._json(500, {"success": False, "error": "Could not update your Matrix password. Please contact the admin."})
+                return
+            except Exception as e:
+                print("Matrix password reset error:", e, flush=True)
+                self._json(500, {"success": False, "error": "Could not reach the homeserver."})
+                return
+            if not reset_audiobookshelf_password(username, new_password):
+                print(f"Warning: Audiobookshelf password reset failed for {username}", flush=True)
+            with PENDING_LOCK:
+                RESET_PENDING.pop(username, None)
+            self._json(200, {"success": True})
             return
 
-        # 3. Standard Registration / Sync
+        # 2b. Existing accounts: link or change their own recovery address
+        if self.path.endswith("/link/start"):
+            username = req_data.get("username", "").strip().lower()
+            if username.startswith("@"): username = username[1:]
+            if ":" in username: username = username.split(":")[0]
+            password = req_data.get("password", "")
+            email = req_data.get("email", "").strip()
+
+            if not username or not password:
+                self._json(400, {"success": False, "error": "Enter your username and password."})
+                return
+            if email.count("@") != 1 or any(c in email for c in "\r\n <>,;"):
+                self._json(400, {"success": False, "error": "Please enter a valid email address."})
+                return
+            now = time.time()
+            with PENDING_LOCK:
+                for key in [k for k, sent in LINK_REQUESTS.items() if now - sent > RECOVERY_TTL]:
+                    LINK_REQUESTS.pop(key, None)
+                last = LINK_REQUESTS.get(username, 0)
+            if now - last < LINK_COOLDOWN:
+                self._json(429, {"success": False, "error": "Please wait a minute before requesting another link."})
+                return
+            try:
+                access_token = matrix_login(username, password)
+            except urllib.error.HTTPError as e:
+                code = matrix_errcode(e)
+                if e.code in (401, 403) or code in ("M_FORBIDDEN", "M_UNAUTHORIZED", "M_USER_DEACTIVATED"):
+                    self._json(401, {"success": False, "error": "That username or password is not correct."})
+                else:
+                    print("Portal login failed:", e.code, code, flush=True)
+                    self._json(500, {"success": False, "error": "Could not reach the homeserver."})
+                return
+            except Exception as e:
+                print("Portal login error:", e, flush=True)
+                self._json(500, {"success": False, "error": "Could not reach the homeserver."})
+                return
+            if email.lower() in account_emails(access_token):
+                save_user_email(username, email)
+                self._json(200, {
+                    "success": True,
+                    "already_linked": True,
+                    "masked_email": mask_email(email),
+                    "message": f"{mask_email(email)} is already verified on your Matrix account, so the portal now sends resets to it.",
+                })
+                return
+            try:
+                sid, client_secret = start_email_link(access_token, email)
+            except urllib.error.HTTPError as e:
+                code = matrix_errcode(e)
+                if code == "M_THREEPID_IN_USE":
+                    self._json(400, {"success": False, "error": "That email is already linked to another account."})
+                elif code in ("M_THREEPID_MEDIUM_NOT_SUPPORTED", "M_UNRECOGNIZED"):
+                    self._json(500, {"success": False, "error": "Email linking is not available right now. Please contact the admin."})
+                else:
+                    print("Email link request failed:", e.code, code, flush=True)
+                    self._json(500, {"success": False, "error": "Could not send the verification email. Please try again later."})
+                return
+            except Exception as e:
+                print("Email link request error:", e, flush=True)
+                self._json(500, {"success": False, "error": "Could not reach the homeserver."})
+                return
+            prune_pending()
+            pending_id = secrets.token_urlsafe(18)
+            with PENDING_LOCK:
+                LINK_REQUESTS[username] = now
+                while len(LINK_REQUESTS) > MAX_PENDING:
+                    LINK_REQUESTS.pop(next(iter(LINK_REQUESTS)))
+                LINK_PENDING[pending_id] = {
+                    "sid": sid, "client_secret": client_secret,
+                    "access_token": access_token, "username": username,
+                    "email": email, "sent": now, "expires": now + PENDING_TTL,
+                }
+            self._json(200, {
+                "success": True,
+                "pending_id": pending_id,
+                "masked_email": mask_email(email),
+                "message": f"Verification link sent to {mask_email(email)}.",
+            })
+            return
+
+        # 3. Finish linking the recovery email after the user clicks the link
+        if self.path.endswith("/register/link"):
+            pending_id = req_data.get("pending_id", "")
+            password = req_data.get("password", "")
+            with PENDING_LOCK:
+                record = LINK_PENDING.get(pending_id)
+            if not record or time.time() > record["expires"]:
+                self._json(400, {"success": False, "error": "This verification link expired. Please request a new one."})
+                return
+            # The address may already be verified on this account (added from
+            # Element, or bound on a previous attempt): adopt it and skip the
+            # bind, which would fail with M_THREEPID_IN_USE otherwise.
+            if record["email"].lower() in account_emails(record["access_token"]):
+                save_user_email(record["username"], record["email"])
+                with PENDING_LOCK:
+                    LINK_PENDING.pop(pending_id, None)
+                self._json(200, {"success": True, "email": record["email"], "already_linked": True})
+                return
+            try:
+                matrix_call(
+                    "/account/3pid/add",
+                    {
+                        "sid": record["sid"],
+                        "client_secret": record["client_secret"],
+                        "auth": {
+                            "type": "m.login.password",
+                            "identifier": {"type": "m.id.user", "user": record["username"]},
+                            "password": password,
+                        },
+                    },
+                    token=record["access_token"],
+                )
+            except urllib.error.HTTPError as e:
+                code = matrix_errcode(e)
+                if code == "M_THREEPID_AUTH_FAILED":
+                    self._json(400, {"success": False, "error": "Open the link we emailed you first, then try again."})
+                elif e.code == 401 or code == "M_FORBIDDEN":
+                    self._json(401, {"success": False, "error": "That password is not correct."})
+                elif code in ("M_THREEPID_IN_USE", "M_THREEPID_MEDIUM_NOT_SUPPORTED"):
+                    self._json(400, {"success": False, "error": "That email is already linked to another account."})
+                else:
+                    print("Email link failed:", e.code, code, flush=True)
+                    self._json(500, {"success": False, "error": "Could not link your email. Please try again."})
+                return
+            except Exception as e:
+                print("Email link error:", e, flush=True)
+                self._json(500, {"success": False, "error": "Could not reach the homeserver."})
+                return
+            save_user_email(record["username"], record["email"])
+            with PENDING_LOCK:
+                LINK_PENDING.pop(pending_id, None)
+            self._json(200, {"success": True, "email": record["email"]})
+            return
+
+        # 3b. Resend the verification link for a pending registration
+        if self.path.endswith("/register/resend"):
+            pending_id = req_data.get("pending_id", "")
+            with PENDING_LOCK:
+                record = LINK_PENDING.get(pending_id)
+            if not record or time.time() > record["expires"]:
+                self._json(400, {"success": False, "error": "This verification link expired. Please request a new one."})
+                return
+            try:
+                sid, client_secret = start_email_link(record["access_token"], record["email"])
+            except Exception as e:
+                print("Email link resend failed:", e, flush=True)
+                self._json(500, {"success": False, "error": "Could not resend the link. Please try again."})
+                return
+            with PENDING_LOCK:
+                record.update({"sid": sid, "client_secret": client_secret, "expires": time.time() + PENDING_TTL})
+            self._json(200, {"success": True, "message": f"Verification link resent to {mask_email(record['email'])}."})
+            return
+
+        # 4. Standard Registration / Sync
         try:
             username = req_data.get("username", "").strip()
             if username.startswith("@"): username = username[1:]
@@ -515,33 +1021,65 @@ class RegisterHandler(BaseHTTPRequestHandler):
             email = req_data.get("email", "").strip()
             token = req_data.get("token", "").strip()
 
-            matrix_payload = json.dumps({
-                "username": username, "password": password,
-                "auth": { "type": "m.login.registration_token", "token": token }
-            }).encode("utf-8")
+            if email and (email.count("@") != 1 or any(c in email for c in "\r\n <>,;")):
+                self._json(400, {"success": False, "error": "Please enter a valid email address."})
+                return
 
-            req = urllib.request.Request("http://127.0.0.1:6167/_matrix/client/v3/register", data=matrix_payload, headers={"Content-Type": "application/json"})
-            user_id = "@" + username + ":moonburst.net"
             try:
-                with urllib.request.urlopen(req) as resp:
-                    resp_data = json.loads(resp.read().decode("utf-8"))
-                    user_id = resp_data.get("user_id", user_id)
+                resp_data = matrix_call("/register", {
+                    "username": username, "password": password,
+                    "auth": {"type": "m.login.registration_token", "token": token},
+                })
             except urllib.error.HTTPError as m_err:
-                err_data = json.loads(m_err.read().decode("utf-8"))
+                try:
+                    err_data = json.loads(m_err.read().decode("utf-8"))
+                except Exception:
+                    err_data = {}
                 if err_data.get("errcode") == "M_USER_IN_USE":
-                    pass
+                    # Never fall through: doing so would overwrite an existing
+                    # account's recovery email and Audiobookshelf password, which
+                    # is an account takeover for anyone with an invite code.
+                    self._json(409, {"success": False, "error": "That username is already taken."})
                 else:
-                    raise m_err
+                    self._json(400, {"success": False, "error": err_data.get("error", "Registration rejected by Matrix homeserver.")})
+                return
 
-            if email:
-                save_user_email(username, email)
+            user_id = resp_data.get("user_id", "@" + username + ":" + SERVER_NAME)
+            access_token = resp_data.get("access_token", "")
 
-            provision_audiobookshelf_user(username, password, email)
+            if not provision_audiobookshelf_user(username, password, email):
+                print(f"Warning: Audiobookshelf provisioning failed for {username}", flush=True)
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"success": True, "user_id": user_id}).encode("utf-8"))
+            # Link the recovery address as a verified 3PID. continuwuity emails
+            # the link itself; the account exists already, so a user who never
+            # clicks it still has a working login.
+            pending_id = None
+            masked = None
+            if email and access_token:
+                try:
+                    sid, client_secret = start_email_link(access_token, email)
+                except urllib.error.HTTPError as e:
+                    print("Email link request failed:", e.code, matrix_errcode(e), flush=True)
+                except Exception as e:
+                    print("Email link request error:", e, flush=True)
+                else:
+                    prune_pending()
+                    pending_id = secrets.token_urlsafe(18)
+                    with PENDING_LOCK:
+                        LINK_PENDING[pending_id] = {
+                            "sid": sid, "client_secret": client_secret,
+                            "access_token": access_token, "username": username,
+                            "email": email, "expires": time.time() + PENDING_TTL,
+                        }
+                    masked = mask_email(email)
+
+            self._json(200, {
+                "success": True,
+                "user_id": user_id,
+                "email_pending": pending_id is not None,
+                "pending_id": pending_id,
+                "masked_email": masked,
+            })
 
         except urllib.error.HTTPError as e:
             try:
@@ -556,10 +1094,8 @@ class RegisterHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"success": False, "error": err_msg}).encode("utf-8"))
 
         except Exception as e:
-            self.send_response(500)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
+            print("Registration error:", e, flush=True)
+            self._json(500, {"success": False, "error": "Internal error. Please contact the admin."})
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("127.0.0.1", ${toString registerPort}), RegisterHandler)
@@ -567,16 +1103,17 @@ if __name__ == "__main__":
 '';
 in
 {
-  # Explicitly grant continuwuity user access to the Gmail secrets
-sops.secrets.gmail_address_website = {
-    key = "gmail_code_website";
-    owner = "moonburst";
+  # Both secrets are read by the portal, which runs as the continuwuity user, so
+  # each one needs its own sops key and that user as owner.
+  sops.secrets.gmail_address_website = {
+    key = "gmail_address_website";
+    owner = "continuwuity";
     mode = "0400";
   };
 
   sops.secrets.gmail_code_website = {
     key = "gmail_code_website";
-    owner = "moonburst";
+    owner = "continuwuity";
     mode = "0400";
   };
 

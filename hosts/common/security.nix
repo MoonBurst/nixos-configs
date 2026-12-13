@@ -91,6 +91,17 @@ services.adguardhome = {
     };
     dns = {
       bind_hosts = [ "0.0.0.0" ];
+      # Cloudflare first: it is authoritative for our own proxied zone and is
+      # never holding a stale negative for a just-added record. Quad9 stays in
+      # rotation and as the fallback for its filtering.
+      upstream_dns = [
+        "https://cloudflare-dns.com/dns-query"
+        "https://dns10.quad9.net/dns-query"
+      ];
+      fallback_dns = [ "https://dns10.quad9.net/dns-query" ];
+      # Cap how long any cached answer (including a negative one) is served.
+      cache_ttl_min = 60;
+      cache_ttl_max = 300;
     };
   };
 };
