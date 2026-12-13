@@ -6,6 +6,76 @@ let
   # Both bridges publish appservice registrations that the homeserver loads.
   registrationPath = "/run/discord-registration.yaml";
   tumblrRegistrationPath = "/run/tumblr-registration.yaml";
+
+  # lettre wants the Gmail address and app password URL-encoded inside the SMTP
+  # URI, which sops cannot do, so build the URI at start-up. The file sits next
+  # to the state directory, which is writable for the service user on every
+  # start (a private runtime directory is not created before ExecStartPre).
+  smtpUriScript = pkgs.writeShellScript "continuwuity-smtp-uri" ''
+    set -u
+    enc() {
+      local s=$1 out= c i
+      for ((i = 0; i < ''${#s}; i++)); do
+        c=''${s:i:1}
+        case $c in
+          [[:alnum:]._~-]) out+=$c ;;
+          *) out+=$(printf '%%%02X' "'$c") ;;
+        esac
+      done
+      printf '%s' "$out"
+    }
+    addr=
+    password=
+    # Activation rewrites /run/secrets while units are restarting, so the files
+    # can read as empty for several seconds. Wait for real values.
+    for ((i = 0; i < 30; i++)); do
+      addr=$(cat ${config.sops.secrets.gmail_address_website.path}) || addr=
+      password=$(cat ${config.sops.secrets.gmail_code_website.path}) || password=
+      if [ -n "$addr" ] && [ -n "$password" ]; then break; fi
+      sleep 1
+    done
+    path=/var/lib/continuwuity/smtp-uri
+    if [ -z "$addr" ] || [ -z "$password" ]; then
+      # Never replace a working URI with a credential-less one: continuwuity's
+      # start-up test passes without credentials and then every send fails.
+      echo "<3>smtp-uri: secrets still empty, keeping the existing URI file" >&2
+      exit 0
+    fi
+    umask 077
+    install_uri() {
+      printf '%s' "$1" > "$path"
+      chown continuwuity:continuwuity "$path" 2>/dev/null || true
+      chmod 600 "$path"
+    }
+    # continuwuity refuses to start when its own start-up SMTP check fails, so
+    # a rejected password must never reach it: verify with curl first and fall
+    # back to a credential-less URI (server runs, email disabled) if it fails.
+    probe_out=
+    auth_ok() {
+      probe_out=$(${pkgs.curl}/bin/curl -sS -m 25 --connect-timeout 15 --ssl-reqd \
+        --url smtps://smtp.gmail.com:465 --user "$addr:$1" \
+        --mail-from "$addr" --mail-rcpt "$addr" -T /dev/null -o /dev/null -v \
+        2>&1) || true
+      printf '%s' "$probe_out" | grep -qE '^< 235'
+    }
+    pass=$password
+    if ! auth_ok "$pass"; then
+      # Google displays app passwords with spaces; some servers reject them in
+      # that form, so retry without them before declaring the credential dead.
+      pass_nospace=$(printf '%s' "$password" | tr -d ' ')
+      if [ "$pass_nospace" != "$password" ] && auth_ok "$pass_nospace"; then
+        pass=$pass_nospace
+      else
+        detail=$(printf '%s' "$probe_out" | grep -E '^< 5' | head -2 | tr -d '\r' | tr '\n' ' ')
+        install_uri "smtps://:@smtp.gmail.com:465"
+        echo "<3>smtp-uri: Gmail rejected the app password (''${detail:-no SMTP response}); installed a placeholder URI so continuwuity starts (email disabled)" >&2
+        exit 0
+      fi
+    fi
+    uri="smtps://$(enc "$addr"):$(enc "$pass")@smtp.gmail.com:465"
+    install_uri "$uri"
+    echo "<3>smtp-uri: verified and wrote ''${#uri} bytes (addr=''${#addr} pass=''${#pass})" >&2
+  '';
 in
 {
   nixpkgs.config.permittedInsecurePackages = [
@@ -22,6 +92,8 @@ in
     owner = "continuwuity";
     content = ''
       CONTINUWUITY_REGISTRATION_TOKEN=${config.sops.placeholder.matrix_registration_secret}
+      CONTINUWUITY_SMTP__CONNECTION_URI_FILE=/var/lib/continuwuity/smtp-uri
+      CONTINUWUITY_SMTP__SENDER=${config.sops.placeholder.gmail_address_website}
     '';
   };
 
@@ -41,7 +113,21 @@ in
         allow_registration = true;
         login_shared_secret_file = puppetSecretPath;
         url_preview = true;
-        url_preview_ip_range_blacklist = [ "127.0.0.0/8" "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "::1/128" ];
+        url_preview_ip_range_blacklist = [
+          "0.0.0.0/8"
+          "10.0.0.0/8"
+          "100.64.0.0/10"
+          "127.0.0.0/8"
+          "169.254.0.0/16"
+          "172.16.0.0/12"
+          "192.0.0.0/24"
+          "192.168.0.0/16"
+          "198.18.0.0/15"
+          "::/128"
+          "::1/128"
+          "fc00::/7"
+          "fe80::/10"
+        ];
       };
       appservice.config_files = [
         registrationPath
@@ -51,16 +137,45 @@ in
   };
 
 
+  # Ordering lives in [Unit]; putting After/Requires in serviceConfig emits
+  # them into [Service], where systemd ignores them ("Unknown key").
+  systemd.services.continuwuity = {
+    after = [ "continuwuity-smtp-uri.service" ];
+    requires = [ "continuwuity-smtp-uri.service" ];
+  };
+
   systemd.services.continuwuity.serviceConfig = {
     DynamicUser = lib.mkForce false;
     User = "continuwuity";
     Group = "continuwuity";
     StateDirectory = "continuwuity";
+    RuntimeDirectory = "continuwuity";
+    RuntimeDirectoryMode = lib.mkForce "0700";
     ReadWritePaths = [ "/var/lib/continuwuity" ];
     EnvironmentFile = config.sops.templates."continuwuity-env".path;
-    # "warn" instead of "err": errors stay quiet but a broken federation or
-    # media setup still shows up instead of failing silently.
-    LogLevelMax = "warn";
+    # Self-service password resets are sent by the homeserver itself; the URI
+    # is written by continuwuity-smtp-uri.service below.
+    StandardError = "journal";
+    # "warning" instead of "err": routine chatter stays quiet but a broken
+    # federation or media setup still shows up. (systemd rejects "warn" and
+    # silently ignores the whole setting.)
+    LogLevelMax = "warning";
+  };
+
+  # lettre wants the Gmail address and app password URL-encoded inside the SMTP
+  # URI, which sops cannot express, so a root oneshot writes it before
+  # continuwuity starts: root can read the 0400 secrets and write into the 0700
+  # state directory, and the script chowns the file to the service user.
+  systemd.services.continuwuity-smtp-uri = {
+    description = "Write the continuwuity SMTP connection URI";
+    after = [ "sops-install-secrets.service" ];
+    before = [ "continuwuity.service" ];
+    requiredBy = [ "continuwuity.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = smtpUriScript;
+    };
   };
 
   users.groups.continuwuity = {};

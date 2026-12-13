@@ -32,12 +32,76 @@ import shutil
 import subprocess
 import threading
 import json
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import html as html_lib
+import re
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 DATA_DIR = "${storageDir}"
 UPLOAD_TMP_DIR = "${tmpDir}"
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(UPLOAD_TMP_DIR, exist_ok=True)
+
+MAX_CHUNK_BYTES = 64 * 1024 * 1024
+MAX_META_BYTES = 1024 * 1024
+APPROVAL_LIMIT = 50 * 1024 * 1024
+SHARE_APPROVER = "http://127.0.0.1:8088"
+UPLOAD_ID_RE = re.compile(r"^up_[0-9]{1,20}_[a-z0-9]{1,32}$")
+SHARE_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+
+APPROVED_UPLOADS = set()
+APPROVAL_LOCK = threading.Lock()
+
+
+def valid_upload_id(value):
+    return bool(value) and UPLOAD_ID_RE.match(value) is not None
+
+
+def valid_share_id(value):
+    return bool(value) and SHARE_ID_RE.match(value) is not None
+
+
+def safe_filename(raw, fallback="archive.zip"):
+    """Reduce client input to one harmless path component."""
+    name = os.path.basename(str(raw).replace("\\", "/")).strip()
+    name = "".join(ch for ch in name if ch >= " " and ch not in '"<>|')
+    name = name.lstrip(".")
+    if not name or name in (".", ".."):
+        return fallback
+    return name[:200]
+
+
+def ensure_within(base, path):
+    base = os.path.realpath(base)
+    target = os.path.realpath(path)
+    return target == base or target.startswith(base + os.sep)
+
+
+def approval_ok(upload_id, total_bytes, token):
+    """Over APPROVAL_LIMIT every upload needs a live desktop approval token."""
+    if total_bytes <= APPROVAL_LIMIT:
+        return True
+    with APPROVAL_LOCK:
+        if upload_id in APPROVED_UPLOADS:
+            return True
+    token = (token or "").strip()
+    if not token:
+        return False
+    req = urllib.request.Request(
+        SHARE_APPROVER + "/verify-auth",
+        headers={"X-Upload-Size": str(total_bytes), "X-Approval-Token": token},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            ok = 200 <= resp.status < 300
+    except Exception:
+        ok = False
+    if ok:
+        with APPROVAL_LOCK:
+            APPROVED_UPLOADS.add(upload_id)
+    return ok
+
 
 EXPIRY_MAP = {
     "1hour": 3600,
@@ -75,6 +139,8 @@ def expiry_cleaner_loop():
                     tdir = os.path.join(UPLOAD_TMP_DIR, tid)
                     if os.path.isdir(tdir) and now - os.path.getmtime(tdir) > 14400:
                         shutil.rmtree(tdir, ignore_errors=True)
+                        with APPROVAL_LOCK:
+                            APPROVED_UPLOADS.discard(tid)
         except Exception:
             pass
         time.sleep(30)
@@ -83,19 +149,60 @@ threading.Thread(target=expiry_cleaner_loop, daemon=True).start()
 
 class StorageHandler(BaseHTTPRequestHandler):
     def do_POST(self):
-        content_length = int(self.headers.get("Content-Length", 0))
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            content_length = 0
         path = self.path
 
         if path == "/upload-chunk":
-            upload_id = self.headers.get("X-Upload-ID")
-            chunk_index = int(self.headers.get("X-Chunk-Index", 0))
-
-            if not upload_id:
-                self.send_error(400, "Missing X-Upload-ID")
+            upload_id = self.headers.get("X-Upload-ID", "")
+            if not valid_upload_id(upload_id):
+                self.send_error(400, "Invalid X-Upload-ID")
+                return
+            try:
+                chunk_index = int(self.headers.get("X-Chunk-Index", 0))
+            except (TypeError, ValueError):
+                self.send_error(400, "Invalid X-Chunk-Index")
+                return
+            if chunk_index < 0 or chunk_index > 99999:
+                self.send_error(400, "Invalid X-Chunk-Index")
+                return
+            if content_length <= 0 or content_length > MAX_CHUNK_BYTES:
+                self.send_error(413, "Chunk too large")
                 return
 
             session_dir = os.path.join(UPLOAD_TMP_DIR, upload_id)
+            if not ensure_within(UPLOAD_TMP_DIR, session_dir):
+                self.send_error(400, "Invalid upload session")
+                return
             os.makedirs(session_dir, exist_ok=True)
+
+            received = 0
+            for name in os.listdir(session_dir):
+                if name.startswith("chunk_"):
+                    try:
+                        received += os.path.getsize(os.path.join(session_dir, name))
+                    except OSError:
+                        pass
+            if not approval_ok(
+                upload_id,
+                received + content_length,
+                self.headers.get("X-Approval-Token"),
+            ):
+                self.close_connection = True
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "error": "Uploads over 50 MB need approval on the desktop.",
+                            "error_code": "approval_required",
+                        }
+                    ).encode()
+                )
+                return
 
             chunk_file = os.path.join(session_dir, f"chunk_{chunk_index:05d}")
             chunk_data = self.rfile.read(content_length)
@@ -108,23 +215,62 @@ class StorageHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"status": "chunk_received", "index": chunk_index}).encode())
 
         elif path == "/assemble-chunk":
-            body = self.rfile.read(content_length).decode()
-            meta = json.loads(body)
-            upload_id = meta.get("upload_id")
-            filename = meta.get("filename", "archive.zip")
-            is_encrypted = meta.get("is_encrypted", False)
-            auth_hash = meta.get("auth_hash", "")
-            salt = meta.get("salt", "")
+            if content_length <= 0 or content_length > MAX_META_BYTES:
+                self.send_error(413, "Metadata too large")
+                return
+            try:
+                meta = json.loads(self.rfile.read(content_length).decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                self.send_error(400, "Invalid JSON")
+                return
+            if not isinstance(meta, dict):
+                self.send_error(400, "Invalid metadata")
+                return
+
+            upload_id = meta.get("upload_id", "")
+            if not valid_upload_id(upload_id):
+                self.send_error(400, "Invalid upload_id")
+                return
+
+            filename = safe_filename(meta.get("filename", "archive.zip"))
+            is_encrypted = bool(meta.get("is_encrypted", False))
+            auth_hash = str(meta.get("auth_hash") or "")
+            salt = str(meta.get("salt") or "")
             expiry = meta.get("expiry", "24hours")
+            if expiry not in EXPIRY_MAP:
+                expiry = "24hours"
             files_manifest = meta.get("files", [])
+            if not isinstance(files_manifest, list):
+                files_manifest = []
 
             session_dir = os.path.join(UPLOAD_TMP_DIR, upload_id)
-            if not os.path.exists(session_dir):
+            if not ensure_within(UPLOAD_TMP_DIR, session_dir) or not os.path.isdir(session_dir):
                 self.send_error(404, "Upload session not found")
                 return
 
+            chunk_files = sorted(f for f in os.listdir(session_dir) if f.startswith("chunk_"))
+            session_bytes = 0
+            for cf in chunk_files:
+                try:
+                    session_bytes += os.path.getsize(os.path.join(session_dir, cf))
+                except OSError:
+                    pass
+            if not approval_ok(upload_id, session_bytes, self.headers.get("X-Approval-Token")):
+                self.close_connection = True
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "error": "Uploads over 50 MB need approval on the desktop.",
+                            "error_code": "approval_required",
+                        }
+                    ).encode()
+                )
+                return
+
             temp_raw_file = os.path.join(session_dir, "raw_stream.bin")
-            chunk_files = sorted([f for f in os.listdir(session_dir) if f.startswith("chunk_")])
             with open(temp_raw_file, "wb") as outfile:
                 for cf in chunk_files:
                     part_path = os.path.join(session_dir, cf)
@@ -138,6 +284,9 @@ class StorageHandler(BaseHTTPRequestHandler):
 
             final_filename = filename if filename.endswith(".zip") else filename + ".zip"
             final_file_path = os.path.join(file_dest_dir, final_filename)
+            if not ensure_within(file_dest_dir, final_file_path):
+                self.send_error(400, "Invalid filename")
+                return
 
             if is_encrypted:
                 shutil.move(temp_raw_file, final_file_path)
@@ -151,8 +300,11 @@ class StorageHandler(BaseHTTPRequestHandler):
                     cmd = ["${pkgs.p7zip}/bin/7z", "a", "-tzip", final_file_path, os.path.join(staging_dir, "*"), "-y"]
                     subprocess.run(cmd, check=True)
                 else:
-                    real_name = files_manifest[0] if files_manifest else filename
+                    real_name = safe_filename(files_manifest[0] if files_manifest else filename)
                     target_inside = os.path.join(staging_dir, real_name)
+                    if not ensure_within(staging_dir, target_inside):
+                        self.send_error(400, "Invalid filename")
+                        return
                     shutil.move(temp_raw_file, target_inside)
                     cmd = ["${pkgs.p7zip}/bin/7z", "a", "-tzip", final_file_path, target_inside, "-y"]
                     subprocess.run(cmd, check=True)
@@ -170,6 +322,8 @@ class StorageHandler(BaseHTTPRequestHandler):
             with open(os.path.join(file_dest_dir, "meta.json"), "w") as mf:
                 json.dump(metadata, mf)
 
+            with APPROVAL_LOCK:
+                APPROVED_UPLOADS.discard(upload_id)
             shutil.rmtree(session_dir, ignore_errors=True)
 
             download_url = f"https://${shareDomain}/d/{share_id}"
@@ -180,6 +334,12 @@ class StorageHandler(BaseHTTPRequestHandler):
 
         elif path.startswith("/api/verify-download/"):
             share_id = path.split("/")[-1]
+            if not valid_share_id(share_id):
+                self.send_error(404, "File not found")
+                return
+            if content_length > MAX_META_BYTES:
+                self.send_error(413, "Payload too large")
+                return
             file_dest_dir = os.path.join(DATA_DIR, share_id)
             meta_path = os.path.join(file_dest_dir, "meta.json")
 
@@ -190,9 +350,12 @@ class StorageHandler(BaseHTTPRequestHandler):
             with open(meta_path, "r") as mf:
                 meta = json.load(mf)
 
-            body = self.rfile.read(content_length).decode()
-            req_data = json.loads(body) if body else {}
-            provided_hash = req_data.get("auth_hash", "")
+            body = self.rfile.read(content_length).decode("utf-8", "replace") if content_length else ""
+            try:
+                req_data = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                req_data = {}
+            provided_hash = str(req_data.get("auth_hash", "")) if isinstance(req_data, dict) else ""
 
             if meta.get("is_encrypted"):
                 if provided_hash != meta.get("auth_hash"):
@@ -215,7 +378,10 @@ class StorageHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/download-file/"):
             parts = path.split("/")
-            share_id = parts[2]
+            share_id = parts[2] if len(parts) > 2 else ""
+            if not valid_share_id(share_id):
+                self.send_error(404, "File not found")
+                return
             file_dest_dir = os.path.join(DATA_DIR, share_id)
             meta_path = os.path.join(file_dest_dir, "meta.json")
 
@@ -226,8 +392,11 @@ class StorageHandler(BaseHTTPRequestHandler):
             with open(meta_path, "r") as mf:
                 meta = json.load(mf)
 
-            filename = meta["filename"]
+            filename = safe_filename(meta.get("filename", "archive.zip"))
             filepath = os.path.join(file_dest_dir, filename)
+            if not ensure_within(file_dest_dir, filepath) or not os.path.isfile(filepath):
+                self.send_error(404, "File not found")
+                return
 
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -240,7 +409,11 @@ class StorageHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/d/"):
-            share_id = path.split("/")[2]
+            parts = path.split("/")
+            share_id = parts[2] if len(parts) > 2 else ""
+            if not valid_share_id(share_id):
+                self.send_error(404, "Download link expired or not found.")
+                return
             file_dest_dir = os.path.join(DATA_DIR, share_id)
             meta_path = os.path.join(file_dest_dir, "meta.json")
 
@@ -251,7 +424,9 @@ class StorageHandler(BaseHTTPRequestHandler):
             with open(meta_path, "r") as mf:
                 meta = json.load(mf)
 
-            filename = meta["filename"]
+            stored_filename = safe_filename(meta.get("filename", "archive.zip"))
+            filename = html_lib.escape(stored_filename)
+            js_filename = json.dumps(stored_filename)
             size_mb = f"{meta['size'] / (1024 * 1024):.1f} MB"
             is_encrypted = meta["is_encrypted"]
             salt = meta.get("salt", "")
@@ -439,7 +614,7 @@ class StorageHandler(BaseHTTPRequestHandler):
           const url = URL.createObjectURL(decryptedBlob);
           const a = document.createElement("a");
           a.href = url;
-          a.download = "{filename}";
+          a.download = {js_filename};
           document.body.appendChild(a);
           a.click();
           a.remove();
@@ -473,8 +648,9 @@ class StorageHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-server = HTTPServer(("127.0.0.1", 8087), StorageHandler)
-server.serve_forever()
+if __name__ == "__main__":
+    server = ThreadingHTTPServer(("127.0.0.1", 8087), StorageHandler)
+    server.serve_forever()
   '';
 
   customCss = pkgs.writeText "custom-microbin.css" ''
@@ -832,6 +1008,7 @@ server.serve_forever()
 
   customJs = pkgs.writeText "custom-microbin.js" ''
     let isApproved = false;
+    let approvalToken = "";
     let activeFiles = [];
     const CHUNK_SIZE = 20 * 1024 * 1024;
 
@@ -1144,13 +1321,19 @@ server.serve_forever()
               "X-Upload-ID": uploadId,
               "X-Chunk-Index": i.toString(),
               "X-Total-Chunks": totalChunks.toString(),
+              "X-Approval-Token": approvalToken,
               "Content-Type": "application/octet-stream"
             },
             body: chunk
           });
 
           if (!res.ok) {
-            alert("Chunk " + (i + 1) + " upload failed.");
+            var chunkError = "Chunk " + (i + 1) + " upload failed.";
+            try {
+              var chunkBody = await res.json();
+              if (chunkBody && chunkBody.error) chunkError = chunkBody.error;
+            } catch (e) {}
+            alert(chunkError);
             mainActionBtn.disabled = false;
             mainActionBtn.textContent = "🚀 Send / Upload";
             return;
@@ -1163,7 +1346,7 @@ server.serve_forever()
 
         var finishRes = await fetch("/assemble-chunk", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", "X-Approval-Token": approvalToken },
           body: JSON.stringify({
             upload_id: uploadId,
             filename: filename,
@@ -1311,6 +1494,7 @@ server.serve_forever()
               if (res.status === "approved") {
                 clearInterval(poll);
                 isApproved = true;
+                approvalToken = res.token || "";
                 modalStatus.style.color = "${accentYellow}";
                 modalStatus.innerText = "✅ Approved! Starting upload now...";
                 setTimeout(function() {
@@ -1342,7 +1526,9 @@ server.serve_forever()
         var totalBytes = 0;
         activeFiles.forEach(function(f) { totalBytes += f.size; });
 
-        if (totalBytes > 50 * 1024 * 1024 && !isApproved) {
+        // Ask just under the server's 50 MiB gate: the ZIP wrapper adds a few
+        // hundred bytes, and a rejected upload would lose the work.
+        if (totalBytes > 49 * 1024 * 1024 && !isApproved) {
           modalOverlay.style.display = "flex";
           if (popupReason) popupReason.focus();
         } else {
@@ -1358,6 +1544,21 @@ server.serve_forever()
   '';
 in
 {
+  users.groups.microbin-uploader = { };
+  users.users.microbin-uploader = {
+    isSystemUser = true;
+    group = "microbin-uploader";
+  };
+
+  # d + Z: create the directory 0750, then hand every existing entry (written
+  # while this ran as root) to the service without rewriting file modes.
+  systemd.tmpfiles.rules = [
+    "d ${storageDir} 0750 microbin-uploader microbin-uploader -"
+    "Z ${storageDir} - microbin-uploader microbin-uploader -"
+    "d ${tmpDir} 0750 microbin-uploader microbin-uploader -"
+    "Z ${tmpDir} - microbin-uploader microbin-uploader -"
+  ];
+
   systemd.services.microbin-chunk-uploader = {
     description = "Microbin Zero-Knowledge Storage Daemon";
     wantedBy = [ "multi-user.target" ];
@@ -1367,6 +1568,13 @@ in
       ExecStart = "${pkgs.python3}/bin/python3 ${chunkUploaderScript}";
       Restart = "always";
       RestartSec = "3s";
+      User = "microbin-uploader";
+      Group = "microbin-uploader";
+      NoNewPrivileges = true;
+      PrivateTmp = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      ReadWritePaths = [ storageDir tmpDir ];
     };
   };
 
@@ -1374,7 +1582,7 @@ in
     enable = true;
     settings = {
       MICROBIN_PORT = "8086";
-      MICROBIN_BIND = "0.0.0.0";
+      MICROBIN_BIND = "127.0.0.1";
       MICROBIN_PUBLIC_PATH = "https://${shareDomain}/";
       MICROBIN_DEFAULT_EXPIRY = "24hours";
       MICROBIN_ENABLE_FILE_UPLOADS = "true";
@@ -1394,8 +1602,8 @@ in
         client_max_body_size 10240M;
         proxy_read_timeout 1800s;
         proxy_send_timeout 1800s;
-        proxy_hide_header Content-Security-Policy;
-        sub_filter_once on;
+                  proxy_hide_header Content-Security-Policy;
+          sub_filter_once on;
         sub_filter '</head>' '<link rel="stylesheet" href="/custom-microbin.css?v=20261027_universal_shadow"><script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script><script src="/custom-microbin.js?v=20261027_universal_shadow"></script></head>';
       '';
 
@@ -1452,6 +1660,9 @@ in
           proxy_set_header X-Real-IP $remote_addr;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
           proxy_set_header Accept-Encoding "";
+          add_header X-Content-Type-Options "nosniff" always;
+          add_header X-Frame-Options "SAMEORIGIN" always;
+          add_header Referrer-Policy "strict-origin-when-cross-origin" always;
         '';
       };
     };

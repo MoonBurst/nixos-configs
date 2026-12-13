@@ -84,11 +84,14 @@
   };
 services.adguardhome = {
   enable = true;
-  openFirewall = true;
+  # The web interface has no password, so it must not leave the box: a LAN
+  # client could otherwise read every device's query history and rewrite the
+  # DNS upstreams. `host` is the knob that binds it (settings.http.address is
+  # ignored by the module); `openFirewall` only ever opened this UI, not DNS.
+  host = "127.0.0.1";
+  port = 3000;
+  openFirewall = false;
   settings = {
-    http = {
-      address = "127.0.0.1:8080";
-    };
     dns = {
       bind_hosts = [ "0.0.0.0" ];
       # Cloudflare first: it is authoritative for our own proxied zone and is

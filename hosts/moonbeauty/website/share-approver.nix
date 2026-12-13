@@ -17,14 +17,23 @@ PORT = 8088
 
 PENDING = {}
 APPROVED_TOKENS = {}
+REQUESTS_BY_IP = {}
 LOCK = threading.Lock()
+
+MAX_BODY_BYTES = 16 * 1024
+APPROVAL_COOLDOWN = 20
+MAX_PENDING = 20
+ALLOWED_ORIGIN = "https://share.moonburst.net"
 
 def cleanup_tokens():
     now = time.time()
     with LOCK:
-        expired = [t for t, exp in APPROVED_TOKENS.items() if now > exp]
-        for t in expired:
+        for t in [t for t, exp in APPROVED_TOKENS.items() if now > exp]:
             del APPROVED_TOKENS[t]
+        for r in [r for r, info in PENDING.items() if now - info.get("created", now) > 3600]:
+            del PENDING[r]
+        for ip in [ip for ip, ts in REQUESTS_BY_IP.items() if now - ts > APPROVAL_COOLDOWN]:
+            del REQUESTS_BY_IP[ip]
 
 def handle_desktop_notification(req_id, size_str, filename, reason_str, expiry_str, ip_str):
     summary = f"🔔 Large Upload Request ({size_str})"
@@ -48,12 +57,12 @@ def handle_desktop_notification(req_id, size_str, filename, reason_str, expiry_s
             if action == "approve":
                 token = str(uuid.uuid4())
                 APPROVED_TOKENS[token] = time.time() + 86400
-                PENDING[req_id] = {"status": "approved", "token": token}
+                PENDING[req_id] = {"status": "approved", "token": token, "created": time.time()}
             else:
-                PENDING[req_id] = {"status": "denied"}
+                PENDING[req_id] = {"status": "denied", "created": time.time()}
     except Exception:
         with LOCK:
-            PENDING[req_id] = {"status": "timeout"}
+            PENDING[req_id] = {"status": "timeout", "created": time.time()}
 
 class RequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -61,7 +70,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "*")
         self.end_headers()
@@ -71,22 +80,44 @@ class RequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         
         if parsed.path == "/request-approval":
-            length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(length).decode("utf-8")
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except (TypeError, ValueError):
+                length = 0
+            if length > MAX_BODY_BYTES:
+                self.send_error(413, "Payload too large")
+                return
+            raw_body = self.rfile.read(length).decode("utf-8", "replace")
             try:
                 data = json.loads(raw_body)
             except Exception:
                 data = {}
+            if not isinstance(data, dict):
+                data = {}
 
-            size_str = data.get("size", "Unknown Size")
-            filename = data.get("filename", "Unknown File")
-            reason_str = data.get("reason", "No reason provided")
-            expiry_str = data.get("expiry", "24 Hours")
-            ip_str = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
+            size_str = str(data.get("size", "Unknown Size"))[:64]
+            filename = str(data.get("filename", "Unknown File")).replace("\n", " ").replace("\r", " ")[:120]
+            reason_str = str(data.get("reason", "No reason provided")).replace("\n", " ").replace("\r", " ")[:200]
+            expiry_str = str(data.get("expiry", "24 Hours"))[:40]
+            # nginx appends the real peer to X-Forwarded-For, so the last entry
+            # is the trustworthy one; the first is client-controlled.
+            ip_str = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[-1].strip()
 
             req_id = str(uuid.uuid4())
+            now = time.time()
             with LOCK:
-                PENDING[req_id] = {"status": "pending"}
+                too_soon = now - REQUESTS_BY_IP.get(ip_str, 0) < APPROVAL_COOLDOWN
+                too_many = len(PENDING) >= MAX_PENDING
+                if not too_soon and not too_many:
+                    REQUESTS_BY_IP[ip_str] = now
+                    PENDING[req_id] = {"status": "pending", "created": now}
+
+            if too_soon or too_many:
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "Too many approval requests. Please wait a moment."}).encode())
+                return
 
             t = threading.Thread(target=handle_desktop_notification, args=(req_id, size_str, filename, reason_str, expiry_str, ip_str))
             t.daemon = True

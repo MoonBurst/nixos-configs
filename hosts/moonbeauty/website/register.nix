@@ -1133,14 +1133,36 @@ in
 
   services.nginx.virtualHosts."register.moonburst.net" = {
     listen = [ { addr = "0.0.0.0"; port = 80; } { addr = "[::]"; port = 80; } ];
-    locations."/" = {
-      proxyPass = "http://127.0.0.1:${toString registerPort}";
-      proxyWebsockets = true;
+          locations = {
+      # Every write path on this app is a token guess, a login or a mail send.
+      "~* ^/api/" = {
+        proxyPass = "http://127.0.0.1:${toString registerPort}";
+        proxyWebsockets = true;
+        extraConfig = ''
+          limit_req zone=portal burst=10 nodelay;
+        '';
+      };
+              "/" = {
+          proxyPass = "http://127.0.0.1:${toString registerPort}";
+          proxyWebsockets = true;
+          extraConfig = ''
+            add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-Frame-Options "SAMEORIGIN" always;
+            add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+          '';
+        };
+      };
     };
-  };
 
   services.nginx.virtualHosts."moonburst.net".locations."~* ^/(register|api)" = {
     proxyPass = "http://127.0.0.1:${toString registerPort}";
     proxyWebsockets = true;
+    extraConfig = ''
+      limit_req zone=portal burst=10 nodelay;
+      add_header X-Content-Type-Options "nosniff" always;
+      add_header X-Frame-Options "SAMEORIGIN" always;
+      add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    '';
   };
 }

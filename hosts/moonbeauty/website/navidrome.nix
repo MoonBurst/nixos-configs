@@ -7,7 +7,7 @@ in
   services.navidrome = {
     enable = true;
     settings = {
-      Address = "0.0.0.0";
+      Address = "127.0.0.1";
       Port = 4533;
       MusicFolder = "/home/moonburst/Music";
       LogLevel = "INFO";
@@ -17,9 +17,9 @@ in
       EnableSharing = true;
 
       ReverseProxyUserHeader = "Remote-User";
-      ReverseProxyWhitelist = "0.0.0.0/0, ::/0, 127.0.0.1/32, ::1/128";
+      ReverseProxyWhitelist = "127.0.0.1/32, ::1/128";
       "ExtAuth.UserHeader" = "Remote-User";
-      "ExtAuth.TrustedSources" = "0.0.0.0/0, ::/0, 127.0.0.1/32, ::1/128";
+      "ExtAuth.TrustedSources" = "127.0.0.1/32, ::1/128";
     };
   };
 

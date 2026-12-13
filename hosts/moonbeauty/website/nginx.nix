@@ -14,6 +14,16 @@ let
     log_not_found off;
   '';
 
+  # Baseline browser hardening for the HTML documents. These sit on the
+  # locations rather than the servers: an nginx `add_header` in a location
+  # replaces the server's set entirely, so a server-level copy would silently
+  # vanish on exactly the pages that matter (and gixy fails the build over it).
+  baselineHeaders = ''
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+  '';
+
   matrixProxyConfig = ''
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
@@ -241,6 +251,21 @@ in
 
   environment.systemPackages = [ unstablePkgs.cloudflared ];
 
+  # Everything arrives through cloudflared on 127.0.0.1, so $remote_addr is the
+  # tunnel, not the visitor. Without real_ip every client would share one
+  # limit_req bucket and a single attacker would lock everyone out.
+  services.nginx.appendHttpConfig = ''
+    set_real_ip_from 127.0.0.1;
+    set_real_ip_from ::1;
+    real_ip_header CF-Connecting-IP;
+
+    # auth: password logins and reset/validation mail requests.
+    # portal: the register/recovery endpoints on the sign-up app.
+    limit_req_zone $binary_remote_addr zone=auth:10m rate=12r/m;
+    limit_req_zone $binary_remote_addr zone=portal:10m rate=20r/m;
+    limit_req_status 429;
+  '';
+
   services.nginx.virtualHosts."_" = {
   listen = [
     {
@@ -303,6 +328,7 @@ in
         proxyPass = "http://127.0.0.1:6167";
         proxyWebsockets = true;
         extraConfig = ''
+          limit_req zone=auth burst=6 nodelay;
           ${matrixProxyConfig}
           if ($request_method = GET) {
             add_header Content-Type application/json;
@@ -319,6 +345,7 @@ in
         proxyPass = "http://127.0.0.1:6167";
         proxyWebsockets = true;
         extraConfig = ''
+          limit_req zone=portal burst=5 nodelay;
           ${matrixProxyConfig}
           if ($request_method = GET) {
             add_header Content-Type application/json;
@@ -355,6 +382,8 @@ in
             add_header Access-Control-Allow-Origin *;
             return 401 '{"errcode":"M_MISSING_TOKEN","error":"Authentication required."}';
           }
+          # Each accepted call sends mail, so cap it per client.
+          limit_req zone=auth burst=5 nodelay;
           ${matrixProxyConfig}
         '';
       };
@@ -387,6 +416,7 @@ in
 
       "/" = {
         root = homepage;
+        extraConfig = baselineHeaders;
       };
     };
   };
@@ -424,7 +454,23 @@ in
         '';
       };
 
-      "~* ^/(sw\\.js|service-worker\\.js)" = {
+      # Sable registers /service-worker.js during start-up and gives up on the
+      # whole app when that fetch fails, so serve the real one. no-store keeps
+      # a stale worker from pinning an old app shell; /sw.js is not fetched by
+      # the app (upstream answers it with the SPA HTML) and stays blocked.
+      "= /service-worker.js" = {
+        extraConfig = ''
+          resolver 1.1.1.1;
+          set $sable_upstream app.sable.moe;
+          proxy_pass https://$sable_upstream;
+          proxy_set_header Host $sable_upstream;
+          proxy_ssl_server_name on;
+          proxy_hide_header Cache-Control;
+          add_header Cache-Control "no-store, must-revalidate" always;
+        '';
+      };
+
+      "~* ^/sw\\.js" = {
         extraConfig = ''
           return 404;
         '';
@@ -442,9 +488,13 @@ in
         }}';
       '';
 
-      "/" = {
-        extraConfig = ''
-          resolver 1.1.1.1;
+              "/" = {
+          extraConfig = ''
+            ${baselineHeaders}
+            # Restated here because a location-level add_header would otherwise
+            # drop the server's Cache-Control (gixy rejects that shadowing).
+            add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+            resolver 1.1.1.1;
           set $sable_upstream app.sable.moe;
           proxy_pass https://$sable_upstream;
           proxy_set_header Host $sable_upstream;
@@ -453,8 +503,8 @@ in
           proxy_hide_header Content-Security-Policy;
           proxy_set_header Accept-Encoding "";
           sub_filter_once off;
-          sub_filter '</head>' '<link rel="stylesheet" href="/custom-sable.css?v=2026_moonburst"><script src="/custom-sable.js?v=20261212"></script></head>';
-        '';
+                      sub_filter '</head>' '<link rel="stylesheet" href="/custom-sable.css?v=2026_moonburst"><script src="/custom-sable.js?v=20261212"></script></head>';
+          '';
         proxyWebsockets = true;
       };
     };

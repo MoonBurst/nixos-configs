@@ -21,9 +21,12 @@ in
         address: http://127.0.0.1:6167
         domain: moonburst.net
         verify_ssl: false
-      appservice:
-        address: http://127.0.0.1:29334
-        port: 29334
+              appservice:
+          address: http://127.0.0.1:29334
+          # Without this the bridge listens on every interface; only the
+          # homeserver (loopback) ever needs to reach it.
+          hostname: 127.0.0.1
+          port: 29334
         database:
           type: postgres
           uri: postgres:///mautrix-discord?host=/run/postgresql

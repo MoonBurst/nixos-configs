@@ -1,9 +1,10 @@
 { config, pkgs, lib, inputs, ... }:
 
 {
-  imports = [
-    ../common/default.nix
-    ./automation.nix
+      imports = [
+      ../common/default.nix
+    #  ./automation.nix   # retired: the `agent` account and its sandbox are gone
+    #                     # (also defined users.users.agent + llama-server)
     ./borg.nix
     ./ffmpeg.nix
     ./moonbeauty-hardware.nix
