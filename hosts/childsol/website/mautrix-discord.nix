@@ -21,12 +21,12 @@ in
         address: http://127.0.0.1:6167
         domain: moonburst.net
         verify_ssl: false
-              appservice:
-          address: http://127.0.0.1:29334
-          # Without this the bridge listens on every interface; only the
-          # homeserver (loopback) ever needs to reach it.
-          hostname: 127.0.0.1
-          port: 29334
+      appservice:
+        address: http://127.0.0.1:29334
+        # Without this the bridge listens on every interface; only the
+        # homeserver (loopback) ever needs to reach it.
+        hostname: 127.0.0.1
+        port: 29334
         database:
           type: postgres
           uri: postgres:///mautrix-discord?host=/run/postgresql
@@ -121,6 +121,11 @@ in
       SupplementaryGroups = [ "continuwuity" "postgres" ];
     };
   };
+
+  # Same numeric IDs on both website servers so replicated files keep access.
+  users.groups.mautrix-discord = { gid = 981; };
+  users.groups.mautrix-discord-registration = { gid = 980; };
+  users.users.mautrix-discord = { uid = 987; };
 
   systemd.tmpfiles.rules = [
     "d /var/lib/mautrix-discord 0750 mautrix-discord mautrix-discord -"

@@ -23,6 +23,11 @@ in
     };
   };
 
+  # Keep the module's system IDs stable on both hosts even though the service
+  # itself runs as moonburst to read the music library.
+  users.groups.navidrome = { gid = 978; };
+  users.users.navidrome = { uid = 985; };
+
   systemd.services.navidrome.serviceConfig = {
     DynamicUser = lib.mkForce false;
     User = lib.mkForce "moonburst";

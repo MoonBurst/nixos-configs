@@ -178,9 +178,12 @@ in
     };
   };
 
-  users.groups.continuwuity = {};
+  # Explicit IDs keep file ownership valid when moonbeauty boots a copy of
+  # this host's data. 975 is unused on both machines (982 is uinput there).
+  users.groups.continuwuity = { gid = 975; };
   users.users.continuwuity = {
     isSystemUser = true;
+    uid = 988;
     group = "continuwuity";
     extraGroups = [ "mautrix-discord" "tumblr-bridge" ];
   };

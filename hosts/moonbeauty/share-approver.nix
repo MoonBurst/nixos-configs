@@ -12,7 +12,7 @@ import subprocess
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
-HOST = "127.0.0.1"
+HOST = "0.0.0.0"
 PORT = 8088
 
 PENDING = {}
@@ -180,11 +180,22 @@ if __name__ == "__main__":
   '';
 in
 {
-  systemd.user.services.share-approver = {
+  # Runs on moonbeauty so notify-send can show the approval prompt on the
+  # desktop. Only the wired LAN interface opens this port for childsol.
+  networking.firewall.interfaces.enp34s0.allowedTCPPorts = [ 8088 ];
+
+  systemd.services.share-approver = {
     description = "Interactive Desktop Approval Daemon for Large File Uploads";
-    wantedBy = [ "graphical-session.target" ];
-    partOf = [ "graphical-session.target" ];
+    wantedBy = [ "multi-user.target" ];
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
     serviceConfig = {
+      User = "moonburst";
+      Group = "users";
+      Environment = [
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
+        "XDG_RUNTIME_DIR=/run/user/1000"
+      ];
       ExecStart = "${approverScript}/bin/share-approver";
       Restart = "always";
       RestartSec = 3;

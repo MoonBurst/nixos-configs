@@ -5,6 +5,10 @@
     port = 8000;
   };
 
+  # Stable IDs shared by childsol and moonbeauty for the replicated data.
+  users.groups.audiobookshelf = { gid = 983; };
+  users.users.audiobookshelf = { uid = 989; };
+
   systemd.services.audiobookshelf.serviceConfig = {
     SupplementaryGroups = [ "users" ];
   };

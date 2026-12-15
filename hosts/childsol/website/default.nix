@@ -21,7 +21,6 @@ in
     ./nginx.nix
     ./navidrome.nix
     ./microbin.nix
-    ./share-approver.nix
     ./audiobookshelf.nix
     ./register.nix
   ];

@@ -368,6 +368,17 @@ b = b.replace(old_limit, new_limit)
 
 with open("pkg/connector/backfill.go", "w") as f:
     f.write(b)
+
+# 3. Retry forbidden (HTTP 403) connections slowly so a Tumblr block can clear
+with open("pkg/connector/client.go", "r") as f:
+    c = f.read()
+
+old_delay = "\t\tdelay := tumblrConnectRetryDelay(attempt)\n"
+assert c.count(old_delay) == 1, "tumblrConnectRetryDelay call not found in client.go"
+c = c.replace(old_delay, old_delay + "\t\tif state.Error == \"tumblr-requests-forbidden\" {\n\t\t\tdelay = jitterDuration(30*time.Minute, 5*time.Minute)\n\t\t}\n")
+
+with open("pkg/connector/client.go", "w") as f:
+    f.write(c)
 '
     '';
 
@@ -426,6 +437,9 @@ in
         personal_filtering_spaces: true
         private_chat_portal_meta: true
         async_events: false
+        # Handle remote events synchronously: tumblr-dms treats queued events as
+        # failures, which leaves a stuck retry job that re-fetches every conversation.
+        portal_event_buffer: 0
         split_portals: false
         resend_bridge_info: false
         no_bridge_info_state_key: false
@@ -544,9 +558,10 @@ in
   };
 
 
-  users.groups.tumblr-bridge = {};
+  users.groups.tumblr-bridge = { gid = 977; };
   users.users.tumblr-bridge = {
     isSystemUser = true;
+    uid = 984;
     group = "tumblr-bridge";
     extraGroups = [ "continuwuity" ];
   };

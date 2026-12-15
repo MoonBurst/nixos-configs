@@ -101,6 +101,24 @@
             ];
           };
 
+          childsol = nixpkgs.lib.nixosSystem {
+            specialArgs = { inherit inputs; };
+            modules = [
+              { nixpkgs.hostPlatform = "x86_64-linux"; }
+              ./hosts/childsol/default.nix
+              { nixpkgs.overlays = [ inputs.nur.overlays.default ]; }
+              inputs.home-manager.nixosModules.home-manager {
+                home-manager.useGlobalPkgs = true;
+                home-manager.useUserPackages = true;
+                home-manager.backupFileExtension = "backup";
+                home-manager.extraSpecialArgs = { inherit inputs; inherit (inputs) nixpkgs-unstable; };
+                home-manager.users.moonburst = { pkgs, ... }: {
+                  home.stateVersion = "26.05";
+                };
+              }
+            ];
+          };
+
         };
       };
     }

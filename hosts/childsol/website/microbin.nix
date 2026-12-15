@@ -5,8 +5,15 @@ let
   # GLOBAL DECLARATIVE THEME & SETTINGS VARIABLES
   # =====================================================================
   shareDomain       = "share.moonburst.net";
-  storageDir        = "/mnt/3TBHDD/microbin-storage";
-  tmpDir            = "/mnt/3TBHDD/microbin-tmp";
+  # childsol uses its own root disk. moonbeauty keeps the original 3TBHDD
+  # location so the same module can serve as a failover there.
+  storageDir        = if config.networking.hostName == "childsol"
+                      then "/var/lib/microbin-storage"
+                      else "/mnt/3TBHDD/microbin-storage";
+  tmpDir            = if config.networking.hostName == "childsol"
+                      then "/var/lib/microbin-tmp"
+                      else "/mnt/3TBHDD/microbin-tmp";
+  shareApprover     = "http://192.168.12.196:8088";
 
   accentBlue        = "#003399";
   accentYellow      = "#F7F700";
@@ -46,7 +53,7 @@ os.makedirs(UPLOAD_TMP_DIR, exist_ok=True)
 MAX_CHUNK_BYTES = 64 * 1024 * 1024
 MAX_META_BYTES = 1024 * 1024
 APPROVAL_LIMIT = 50 * 1024 * 1024
-SHARE_APPROVER = "http://127.0.0.1:8088"
+SHARE_APPROVER = "${shareApprover}"
 UPLOAD_ID_RE = re.compile(r"^up_[0-9]{1,20}_[a-z0-9]{1,32}$")
 SHARE_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
@@ -1544,9 +1551,10 @@ if __name__ == "__main__":
   '';
 in
 {
-  users.groups.microbin-uploader = { };
+  users.groups.microbin-uploader = { gid = 979; };
   users.users.microbin-uploader = {
     isSystemUser = true;
+    uid = 986;
     group = "microbin-uploader";
   };
 
@@ -1633,12 +1641,12 @@ in
       };
 
       locations."= /request-approval" = {
-        proxyPass = "http://127.0.0.1:8088/request-approval";
+        proxyPass = "${shareApprover}/request-approval";
         extraConfig = "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;";
       };
 
       locations."= /check-approval" = {
-        proxyPass = "http://127.0.0.1:8088/check-approval";
+        proxyPass = "${shareApprover}/check-approval";
       };
 
       locations."~ ^/(upload-chunk|assemble-chunk|d/|download-file/|api/)" = {

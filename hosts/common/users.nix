@@ -32,10 +32,11 @@
       "@${pkgs.util-linux}/sbin/agetty agetty --login-program ${config.services.getty.loginProgram} --autologin moonburst --noclear --keep-baud %I 115200,38400,9600 $TERM"
     ];
   };
-  # Auto start Hyprland on Login to TTY1
-  environment.loginShellInit = ''
-    if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
-      exec sway
-    fi
-  '';
+  # Auto-start on TTY1 login is disabled.
+  # To start a session by hand, run `sway` from a TTY.
+  # environment.loginShellInit = ''
+  #   if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+  #     exec sway
+  #   fi
+  # '';
 }

@@ -11,12 +11,18 @@
     ./mounts.nix
     ./sage.nix
     ./test.nix
-    ./website
+    # Website data is copied from childsol. website-standby.nix imports the
+    # website modules but gates them until the failover marker exists.
+    ./website-standby.nix
+    ./share-approver.nix
     ./corectrl.nix
   #  ./ai.nix
 #    ./vm.nix
   ];
 
+  home-manager.users.moonburst = {
+    imports = [];
+  };
 
   environment.sessionVariables = {
     WLR_DRM_DEVICES = "/dev/dri/card0";
