@@ -11,9 +11,9 @@
     ./mounts.nix
     ./sage.nix
     ./test.nix
-    # Website data is copied from childsol. website-standby.nix imports the
+    # Matrix data is copied from childsol. website-standby.nix imports the
     # website modules but gates them until the failover marker exists.
-    ./website-standby.nix
+    ../childsol/website/website-standby.nix
     ./share-approver.nix
     ./corectrl.nix
   #  ./ai.nix

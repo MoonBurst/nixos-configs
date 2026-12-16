@@ -7,7 +7,7 @@
     ./childsol-hardware.nix
     ../common/default.nix
     ./website
-    ./failover.nix
+    ./website/failover.nix
   ];
 
   # GRUB on the ADATA SSD. Use by-id: /dev/sda can become the USB stick.

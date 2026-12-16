@@ -1,7 +1,7 @@
 { config, pkgs, lib, ... }:
 
 let
-  websiteServices = [
+  matrixServices = [
     "postgresql"
     "postgresql-setup"
     "continuwuity"
@@ -9,13 +9,16 @@ let
     "mautrix-discord"
     "mautrix-discord-registration"
     "tumblr-bridge"
+    "matrix-registration-portal"
+    "nginx"
+    "cloudflared-tunnel"
+  ];
+  # All website units stay gated on childsol until the primary gate runs.
+  websiteServices = matrixServices ++ [
     "navidrome"
     "audiobookshelf"
     "microbin"
     "microbin-chunk-uploader"
-    "matrix-registration-portal"
-    "nginx"
-    "cloudflared-tunnel"
   ];
   websiteUnits = map (name: "${name}.service") websiteServices;
 
@@ -29,12 +32,26 @@ let
     MARKER=/run/website-primary-active
     ${pkgs.systemd}/bin/systemctl stop \
       cloudflared-tunnel.service nginx.service matrix-registration-portal.service \
-      microbin-chunk-uploader.service microbin.service audiobookshelf.service \
-      navidrome.service tumblr-bridge.service mautrix-discord.service \
-      mautrix-discord-registration.service continuwuity.service \
-      continuwuity-smtp-uri.service postgresql-setup.service postgresql.service >/dev/null 2>&1 || true
+      continuwuity.service continuwuity-smtp-uri.service mautrix-discord.service \
+      mautrix-discord-registration.service tumblr-bridge.service \
+      postgresql-setup.service postgresql.service >/dev/null 2>&1 || true
+    stopped=0
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+      stopped=1
+      for unit in continuwuity.service mautrix-discord.service tumblr-bridge.service postgresql.service; do
+        if ${pkgs.systemd}/bin/systemctl is-active --quiet "$unit"; then
+          stopped=0
+        fi
+      done
+      [ "$stopped" -eq 1 ] && break
+      ${pkgs.coreutils}/bin/sleep 1
+    done
+    if [ "$stopped" -ne 1 ]; then
+      echo "website-failback-prepare: Matrix services did not stop" >&2
+      exit 1
+    fi
     ${pkgs.coreutils}/bin/rm -f "$MARKER" /run/website-primary-guard-paused /run/website-primary-guard-misses
-    echo "website-failback-prepare: childsol is passive" >&2
+    echo "website-failback-prepare: childsol Matrix is passive" >&2
     exit 0
   '';
 
@@ -51,10 +68,9 @@ let
         ${pkgs.coreutils}/bin/rm -f "$MARKER"
         ${pkgs.systemd}/bin/systemctl stop \
           cloudflared-tunnel.service nginx.service matrix-registration-portal.service \
-          microbin-chunk-uploader.service microbin.service audiobookshelf.service \
-          navidrome.service tumblr-bridge.service mautrix-discord.service \
-          mautrix-discord-registration.service continuwuity.service \
-          continuwuity-smtp-uri.service postgresql-setup.service postgresql.service \
+          continuwuity.service continuwuity-smtp-uri.service mautrix-discord.service \
+          mautrix-discord-registration.service tumblr-bridge.service \
+          postgresql-setup.service postgresql.service \
           >/dev/null 2>&1 || true
         echo "website-failback-activate: failed (rc=$rc)" >&2
       fi
@@ -67,10 +83,8 @@ let
     ${pkgs.systemd}/bin/systemctl start postgresql-setup.service \
       mautrix-discord-registration.service continuwuity-smtp-uri.service \
       continuwuity.service mautrix-discord.service tumblr-bridge.service \
-      navidrome.service audiobookshelf.service microbin.service \
-      microbin-chunk-uploader.service matrix-registration-portal.service \
-      nginx.service cloudflared-tunnel.service
-    echo "website-failback-activate: childsol is serving" >&2
+      matrix-registration-portal.service nginx.service cloudflared-tunnel.service
+    echo "website-failback-activate: childsol Matrix is serving" >&2
   '';
 
   guardScript = pkgs.writeShellScript "website-primary-guard" ''
@@ -84,14 +98,13 @@ let
     [ -e "$MARKER" ] || exit 0
 
     stop_local() {
-      echo "website-primary-guard: class=$1; stopping childsol website" >&2
+      echo "website-primary-guard: class=$1; stopping childsol Matrix" >&2
       ${pkgs.coreutils}/bin/rm -f "$MARKER" "$PAUSED" "$MISSFILE"
       ${pkgs.systemd}/bin/systemctl stop \
         cloudflared-tunnel.service nginx.service matrix-registration-portal.service \
-        microbin-chunk-uploader.service microbin.service audiobookshelf.service \
-        navidrome.service tumblr-bridge.service mautrix-discord.service \
-        mautrix-discord-registration.service continuwuity.service \
-        continuwuity-smtp-uri.service postgresql-setup.service postgresql.service \
+        continuwuity.service continuwuity-smtp-uri.service mautrix-discord.service \
+        mautrix-discord-registration.service tumblr-bridge.service \
+        postgresql-setup.service postgresql.service \
         >/dev/null 2>&1 || true
     }
 
@@ -101,15 +114,14 @@ let
       ${pkgs.systemd}/bin/systemctl start \
         postgresql-setup.service mautrix-discord-registration.service \
         continuwuity-smtp-uri.service continuwuity.service mautrix-discord.service \
-        tumblr-bridge.service navidrome.service audiobookshelf.service \
-        microbin.service microbin-chunk-uploader.service \
-        matrix-registration-portal.service nginx.service cloudflared-tunnel.service \
+        tumblr-bridge.service matrix-registration-portal.service \
+        nginx.service cloudflared-tunnel.service \
         >/dev/null 2>&1 || true
     }
 
     if [ -e "$PAUSED" ]; then
-      # Check whether moonbeauty has taken over. Retry when Tailscale is
-      # still reconnecting before we decide to resume childsol.
+      # Wait until moonbeauty answers before deciding to resume childsol.
+      rc=255
       for attempt in 1 2 3 4 5; do
         ${pkgs.openssh}/bin/ssh ${sshOpts} root@${moonbeautyHost} \
           "test -e /var/lib/website-standby/failover-active" >/dev/null 2>&1
@@ -124,7 +136,7 @@ let
         ${pkgs.coreutils}/bin/sleep 3
       done
 
-      if ! ${pkgs.curl}/bin/curl -fsS --max-time 3 "$INTERNET_URL" >/dev/null 2>&1; then
+      if [ "$rc" -ne 1 ]; then
         exit 0
       fi
 
@@ -135,24 +147,47 @@ let
         exit 0
       fi
 
+      if ! ${pkgs.curl}/bin/curl -fsS --max-time 3 "$INTERNET_URL" >/dev/null 2>&1; then
+        exit 0
+      fi
+
       ${pkgs.coreutils}/bin/rm -f "$PAUSED" "$MISSFILE"
       start_local
-      echo "website-primary-guard: Internet is back; resuming childsol website" >&2
+      echo "website-primary-guard: childsol Matrix is active again" >&2
       exit 0
     fi
 
     # If moonbeauty reports that it has taken over, stop immediately.
     ${pkgs.openssh}/bin/ssh ${sshOpts} root@${moonbeautyHost} \
       "test -e /var/lib/website-standby/failover-active" >/dev/null 2>&1
-    if [ "$?" -eq 0 ]; then
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
       stop_local "moonbeauty-active"
       exit 0
     fi
 
-    # If childsol loses Internet access, pause writes before moonbeauty promotes.
+    internet_ok=0
     if ${pkgs.curl}/bin/curl -fsS --max-time 3 "$INTERNET_URL" >/dev/null 2>&1; then
+      internet_ok=1
+    fi
+
+    # If moonbeauty is reachable and passive, childsol stays primary as long
+    # as it has Internet.
+    if [ "$rc" -eq 1 ] && [ "$internet_ok" -eq 1 ]; then
       ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
       exit 0
+    fi
+
+    # If moonbeauty did not answer, keep serving only while the public Matrix
+    # endpoint is healthy. A healthy public endpoint stops moonbeauty from
+    # promoting. If it is also down, fence local writes so both hosts never
+    # write Matrix data at the same time.
+    if [ "$rc" -ne 1 ] && [ "$internet_ok" -eq 1 ]; then
+      if ${pkgs.curl}/bin/curl -fsS --max-time 3 "$PUBLIC_URL" 2>/dev/null \
+           | ${pkgs.gnugrep}/bin/grep -q '"versions"'; then
+        ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
+        exit 0
+      fi
     fi
 
     misses=0
@@ -171,13 +206,14 @@ let
     ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
     ${pkgs.systemd}/bin/systemctl stop \
       cloudflared-tunnel.service nginx.service matrix-registration-portal.service \
-      microbin-chunk-uploader.service microbin.service audiobookshelf.service \
-      navidrome.service tumblr-bridge.service mautrix-discord.service \
-      mautrix-discord-registration.service continuwuity.service \
-      continuwuity-smtp-uri.service postgresql-setup.service postgresql.service \
+      continuwuity.service continuwuity-smtp-uri.service mautrix-discord.service \
+      mautrix-discord-registration.service tumblr-bridge.service \
+      postgresql-setup.service postgresql.service \
       >/dev/null 2>&1 || true
+    # Push one final Matrix snapshot now that Matrix has stopped writing.
+    ${pkgs.systemd}/bin/systemctl --no-block start website-replication.service || true
     : > "$PAUSED"
-    echo "website-primary-guard: Internet is unreachable; childsol website paused" >&2
+    echo "website-primary-guard: childsol Matrix paused" >&2
   '';
 
   primaryGateScript = pkgs.writeShellScript "website-primary-gate" ''
@@ -218,11 +254,11 @@ let
     fi
 
     if [ "$blocked" -eq 1 ]; then
-      rm -f "$MARKER"
-      echo "website-primary-gate: moonbeauty is active; keeping childsol website stopped" >&2
+      ${pkgs.coreutils}/bin/rm -f "$MARKER"
+      echo "website-primary-gate: moonbeauty is active; keeping childsol Matrix stopped" >&2
     else
       touch "$MARKER"
-      echo "website-primary-gate: childsol is the website primary" >&2
+      echo "website-primary-gate: childsol is the Matrix primary" >&2
     fi
     exit 0
   '';
@@ -232,47 +268,50 @@ let
     BASE=/var/lib/failover-snapshots
     STATE="$BASE/current"
     SNAPS=/var/lib/website-standby/snapshots
-    REMOTE=root@${moonbeautyHost}
     NAME=$(${pkgs.coreutils}/bin/date -u +%Y%m%d-%H%M%S)
     ${pkgs.coreutils}/bin/mkdir -p "$BASE"
-    if [ -e "$BASE/root-$NAME" ] || [ -e "$BASE/home-$NAME" ]; then
+    if [ -e "$BASE/matrix-$NAME" ] || [ -e "$BASE/root-$NAME" ]; then
       NAME="$NAME-$$"
     fi
+    ROOT="$BASE/root-$NAME"
+    MATRIX="$BASE/matrix-$NAME"
 
     cleanup_new() {
-      btrfs subvolume delete "$BASE/root-$NAME" >/dev/null 2>&1 || true
-      btrfs subvolume delete "$BASE/home-$NAME" >/dev/null 2>&1 || true
+      btrfs subvolume delete "$MATRIX" >/dev/null 2>&1 || true
+      btrfs subvolume delete "$ROOT" >/dev/null 2>&1 || true
     }
     trap cleanup_new ERR
 
-    btrfs subvolume snapshot -r / "$BASE/root-$NAME"
-    btrfs subvolume snapshot -r /home "$BASE/home-$NAME"
+    # One atomic snapshot of the live filesystem, then copy out only the
+    # Matrix directories with reflinks so the snapshot stays small.
+    btrfs subvolume snapshot -r / "$ROOT"
+    btrfs subvolume create "$MATRIX"
+    for path in var/lib/continuwuity var/lib/mautrix-discord var/lib/tumblr-bridge var/lib/postgresql; do
+      ${pkgs.coreutils}/bin/mkdir -p "$MATRIX/$(${pkgs.coreutils}/bin/dirname "$path")"
+      ${pkgs.coreutils}/bin/cp -a --reflink=auto "$ROOT/$path" "$MATRIX/$path"
+    done
+    btrfs subvolume delete "$ROOT" >/dev/null 2>&1 || true
+    btrfs property set -ts "$MATRIX" ro true
 
     PREV=""
     if [ -f "$STATE" ]; then
       PREV=$(${pkgs.coreutils}/bin/cat "$STATE" || true)
     fi
     USE_PARENT=0
-    if [ -n "$PREV" ] && [ -d "$BASE/root-$PREV" ] && [ -d "$BASE/home-$PREV" ]; then
+    if [ -n "$PREV" ] && [ -d "$BASE/matrix-$PREV" ]; then
       if ${pkgs.openssh}/bin/ssh ${sshOpts} root@${moonbeautyHost} \
-           "test -f /var/lib/website-standby/ready/$PREV && test -d '$SNAPS/root-$PREV' && test -d '$SNAPS/home-$PREV'"; then
+           "test -f /var/lib/website-standby/ready/$PREV && test -d '$SNAPS/matrix-$PREV'"; then
         USE_PARENT=1
       fi
     fi
 
-    send_sub() {
-      sub="$1"
-      if [ "$USE_PARENT" -eq 1 ]; then
-        btrfs send -p "$BASE/$sub-$PREV" "$BASE/$sub-$NAME" \
-          | ${pkgs.openssh}/bin/ssh ${sshOpts} root@${moonbeautyHost} /run/current-system/sw/bin/website-standby-receive
-      else
-        btrfs send "$BASE/$sub-$NAME" \
-          | ${pkgs.openssh}/bin/ssh ${sshOpts} root@${moonbeautyHost} /run/current-system/sw/bin/website-standby-receive
-      fi
-    }
-
-    send_sub root
-    send_sub home
+    if [ "$USE_PARENT" -eq 1 ]; then
+      btrfs send -p "$BASE/matrix-$PREV" "$MATRIX" \
+        | ${pkgs.openssh}/bin/ssh ${sshOpts} root@${moonbeautyHost} /run/current-system/sw/bin/website-standby-receive
+    else
+      btrfs send "$MATRIX" \
+        | ${pkgs.openssh}/bin/ssh ${sshOpts} root@${moonbeautyHost} /run/current-system/sw/bin/website-standby-receive
+    fi
 
     ${pkgs.openssh}/bin/ssh ${sshOpts} root@${moonbeautyHost} \
       "/run/current-system/sw/bin/website-standby-finalize '$NAME'"
@@ -280,15 +319,15 @@ let
     printf '%s\n' "$NAME" > "$STATE"
     trap - ERR
 
-    for old in "$BASE"/root-* "$BASE"/home-*; do
+    for old in "$BASE"/matrix-* "$BASE"/root-* "$BASE"/home-*; do
       [ -e "$old" ] || continue
       base=$(${pkgs.coreutils}/bin/basename "$old")
-      if [ "$base" = "root-$NAME" ] || [ "$base" = "home-$NAME" ]; then
+      if [ "$base" = "matrix-$NAME" ]; then
         continue
       fi
       btrfs subvolume delete "$old" >/dev/null 2>&1 || true
     done
-    echo "website-replication: synced $NAME" >&2
+    echo "website-replication: synced Matrix snapshot $NAME" >&2
   '';
 in
 {
@@ -330,10 +369,9 @@ in
       };
     };
 
-    # Push a consistent btrfs snapshot of the website data to moonbeauty.
-    # Both / (var/lib, /mnt/nvme1tb) and /home are separate btrfs subvolumes.
+    # Push a consistent btrfs snapshot of the Matrix data to moonbeauty.
     website-replication = {
-      description = "Replicate website data snapshots to moonbeauty";
+      description = "Replicate Matrix data snapshots to moonbeauty";
       unitConfig.ConditionPathExists = "/run/website-primary-active";
       wants = [ "network-online.target" "website-primary-gate.service" ];
       after = [ "network-online.target" "website-primary-gate.service" ];
@@ -348,7 +386,7 @@ in
     };
 
     website-primary-guard = {
-      description = "Fence childsol when moonbeauty is active or the Internet is gone";
+      description = "Fence childsol Matrix when moonbeauty is active or the split risk is high";
       wants = [ "tailscaled-set.service" ];
       after = [ "tailscaled-set.service" ];
       path = [ pkgs.coreutils pkgs.openssh pkgs.curl pkgs.gnugrep pkgs.systemd pkgs.bash ];
@@ -377,13 +415,13 @@ in
   };
 
   systemd.timers.website-replication = {
-    description = "Replicate website data every minute";
+    description = "Replicate Matrix data every 15 seconds";
     wantedBy = [ "timers.target" ];
     timerConfig = {
       Unit = "website-replication.service";
-      OnBootSec = "60s";
-      OnUnitActiveSec = "1min";
-      AccuracySec = "15s";
+      OnBootSec = "30s";
+      OnUnitActiveSec = "15s";
+      AccuracySec = "5s";
     };
   };
 }

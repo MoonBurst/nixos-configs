@@ -1,7 +1,7 @@
 { config, pkgs, lib, ... }:
 
 let
-  websiteServices = [
+  matrixServices = [
     "postgresql"
     "postgresql-setup"
     "continuwuity"
@@ -9,14 +9,17 @@ let
     "mautrix-discord"
     "mautrix-discord-registration"
     "tumblr-bridge"
-    "navidrome"
-    "audiobookshelf"
-    "microbin"
-    "microbin-chunk-uploader"
     "matrix-registration-portal"
     "nginx"
     "cloudflared-tunnel"
   ];
+  extraWebsiteServices = [
+    "navidrome"
+    "audiobookshelf"
+    "microbin"
+    "microbin-chunk-uploader"
+  ];
+  websiteServices = matrixServices ++ extraWebsiteServices;
   websiteUnits = map (name: "${name}.service") websiteServices;
 
   childsolHost = "childsol";
@@ -38,22 +41,28 @@ let
     READY=${ready}
     SNAPS=${snapshots}
     NAME="$1"
+    if [ ! -d "$SNAPS/matrix-$NAME" ]; then
+      echo "website-standby-finalize: Matrix snapshot matrix-$NAME is missing" >&2
+      exit 1
+    fi
     ${pkgs.coreutils}/bin/mkdir -p "$READY"
     ${pkgs.coreutils}/bin/touch "$READY/$NAME"
 
-    # Keep only the two newest complete snapshots on the standby.
+    # Keep only the three newest complete snapshots on the standby.
     cd "$READY"
-    for old in $(${pkgs.coreutils}/bin/ls -1 | ${pkgs.coreutils}/bin/sort -r | ${pkgs.coreutils}/bin/tail -n +3); do
+    for old in $(${pkgs.coreutils}/bin/ls -1 | ${pkgs.coreutils}/bin/sort -r | ${pkgs.coreutils}/bin/tail -n +4); do
       ${pkgs.coreutils}/bin/rm -f "$READY/$old"
+      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$SNAPS/matrix-$old" >/dev/null 2>&1 || true
       ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$SNAPS/root-$old" >/dev/null 2>&1 || true
       ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$SNAPS/home-$old" >/dev/null 2>&1 || true
     done
 
     # Remove partial receives that have no complete marker.
-    for snap in "$SNAPS"/root-* "$SNAPS"/home-*; do
+    for snap in "$SNAPS"/matrix-* "$SNAPS"/root-* "$SNAPS"/home-*; do
       [ -e "$snap" ] || continue
       snapbase=$(${pkgs.coreutils}/bin/basename "$snap")
       case "$snapbase" in
+        matrix-*) n="''${snapbase#matrix-}" ;;
         root-*) n="''${snapbase#root-}" ;;
         home-*) n="''${snapbase#home-}" ;;
       esac
@@ -66,11 +75,10 @@ let
   mountScript = pkgs.writeShellScript "website-standby-mount" ''
     set -eu
     FLAG=${flag}
-    ROOT=${base}/active-root
-    ACTIVE_HOME=${base}/active-home
+    ACTIVE=${base}/active-matrix
     [ -e "$FLAG" ] || exit 0
-    if [ ! -d "$ROOT/var/lib/continuwuity" ] || [ ! -d "$ACTIVE_HOME/moonburst/Music" ]; then
-      echo "website-standby-mount: active snapshot is missing" >&2
+    if [ ! -d "$ACTIVE/var/lib/continuwuity" ] || [ ! -d "$ACTIVE/var/lib/postgresql" ]; then
+      echo "website-standby-mount: active Matrix snapshot is missing" >&2
       exit 1
     fi
 
@@ -83,18 +91,11 @@ let
       fi
     }
 
-    bind_mount "$ROOT/var/lib/continuwuity" /var/lib/continuwuity
-    bind_mount "$ROOT/var/lib/mautrix-discord" /var/lib/mautrix-discord
-    bind_mount "$ROOT/var/lib/tumblr-bridge" /var/lib/tumblr-bridge
-    bind_mount "$ROOT/var/lib/navidrome" /var/lib/navidrome
-    bind_mount "$ROOT/var/lib/audiobookshelf" /var/lib/audiobookshelf
-    bind_mount "$ROOT/var/lib/postgresql" /var/lib/postgresql
-    bind_mount "$ROOT/var/lib/private/microbin" /var/lib/private/microbin
-    bind_mount "$ROOT/var/lib/microbin-storage" /mnt/3TBHDD/microbin-storage
-    bind_mount "$ROOT/var/lib/microbin-tmp" /mnt/3TBHDD/microbin-tmp
-    bind_mount "$ROOT/mnt/nvme1tb/Audio Books" "/mnt/nvme1tb/Audio Books"
-    bind_mount "$ACTIVE_HOME/moonburst/Music" /home/moonburst/Music
-    echo "website-standby-mount: bind mounts ready" >&2
+    bind_mount "$ACTIVE/var/lib/continuwuity" /var/lib/continuwuity
+    bind_mount "$ACTIVE/var/lib/mautrix-discord" /var/lib/mautrix-discord
+    bind_mount "$ACTIVE/var/lib/tumblr-bridge" /var/lib/tumblr-bridge
+    bind_mount "$ACTIVE/var/lib/postgresql" /var/lib/postgresql
+    echo "website-standby-mount: Matrix bind mounts ready" >&2
   '';
 
   promoteScript = pkgs.writeShellScript "website-standby-promote" ''
@@ -103,42 +104,36 @@ let
     SNAPS=${snapshots}
     READY=${ready}
     FLAG=${flag}
-    ACTIVE_ROOT="$BASE/active-root"
-    ACTIVE_HOME="$BASE/active-home"
+    ACTIVE_MATRIX="$BASE/active-matrix"
 
     latest=$(${pkgs.coreutils}/bin/ls -1 "$READY" 2>/dev/null | ${pkgs.coreutils}/bin/sort | ${pkgs.coreutils}/bin/tail -n 1 || true)
     if [ -z "$latest" ]; then
       echo "website-standby-promote: no complete snapshot is ready" >&2
       exit 1
     fi
-    if [ ! -d "$SNAPS/root-$latest" ] || [ ! -d "$SNAPS/home-$latest" ]; then
-      echo "website-standby-promote: snapshot $latest is incomplete" >&2
+    if [ ! -d "$SNAPS/matrix-$latest" ]; then
+      echo "website-standby-promote: Matrix snapshot $latest is incomplete" >&2
       exit 1
     fi
 
-    for dst in /var/lib/continuwuity /var/lib/mautrix-discord /var/lib/tumblr-bridge \
-               /var/lib/navidrome /var/lib/audiobookshelf /var/lib/postgresql \
-               /var/lib/private/microbin /mnt/3TBHDD/microbin-storage \
-               /mnt/3TBHDD/microbin-tmp "/mnt/nvme1tb/Audio Books" /home/moonburst/Music; do
+    for dst in /var/lib/continuwuity /var/lib/mautrix-discord \
+               /var/lib/tumblr-bridge /var/lib/postgresql; do
       if ${pkgs.util-linux}/bin/findmnt -M "$dst" >/dev/null 2>&1; then
         ${pkgs.util-linux}/bin/umount "$dst" || true
       fi
     done
 
-    if [ -e "$ACTIVE_ROOT" ]; then
-      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$ACTIVE_ROOT" >/dev/null 2>&1 || true
+    if [ -e "$ACTIVE_MATRIX" ]; then
+      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$ACTIVE_MATRIX" >/dev/null 2>&1 || true
     fi
-    if [ -e "$ACTIVE_HOME" ]; then
-      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$ACTIVE_HOME" >/dev/null 2>&1 || true
+    if [ -e "$BASE/active-root" ]; then
+      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$BASE/active-root" >/dev/null 2>&1 || true
+    fi
+    if [ -e "$BASE/active-home" ]; then
+      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$BASE/active-home" >/dev/null 2>&1 || true
     fi
 
-    ${pkgs.btrfs-progs}/bin/btrfs subvolume snapshot "$SNAPS/root-$latest" "$ACTIVE_ROOT"
-    ${pkgs.btrfs-progs}/bin/btrfs subvolume snapshot "$SNAPS/home-$latest" "$ACTIVE_HOME"
-
-    # Moonburst has a different UID/GID on moonbeauty. Fix the writable
-    # copies that Navidrome needs and the music library it reads.
-    ${pkgs.coreutils}/bin/chown -R moonburst:users "$ACTIVE_ROOT/var/lib/navidrome"
-    ${pkgs.coreutils}/bin/chown -R moonburst:moonburst "$ACTIVE_HOME/moonburst/Music"
+    ${pkgs.btrfs-progs}/bin/btrfs subvolume snapshot "$SNAPS/matrix-$latest" "$ACTIVE_MATRIX"
 
     ${pkgs.coreutils}/bin/rm -f /run/website-standby-misses
     : > "$FLAG"
@@ -148,10 +143,8 @@ let
     ${pkgs.systemd}/bin/systemctl start postgresql-setup.service \
       mautrix-discord-registration.service continuwuity-smtp-uri.service \
       continuwuity.service mautrix-discord.service tumblr-bridge.service \
-      navidrome.service audiobookshelf.service microbin.service \
-      microbin-chunk-uploader.service matrix-registration-portal.service \
-      nginx.service cloudflared-tunnel.service
-    echo "website-standby-promote: promoted snapshot $latest" >&2
+      matrix-registration-portal.service nginx.service cloudflared-tunnel.service
+    echo "website-standby-promote: promoted Matrix snapshot $latest" >&2
   '';
 
   failbackScript = pkgs.writeShellScript "website-standby-failback" ''
@@ -160,8 +153,7 @@ let
     FLAG=${flag}
     BUSY=/run/website-standby-failback-busy
     HEALTH=/run/website-standby-healthy
-    ACTIVE_ROOT="$BASE/active-root"
-    ACTIVE_HOME="$BASE/active-home"
+    ACTIVE_MATRIX="$BASE/active-matrix"
     SSH_OPTS="${sshOpts}"
     RSYNC="${pkgs.rsync}/bin/rsync"
     CHILD="root@${childsolHost}"
@@ -176,18 +168,29 @@ let
       ${pkgs.systemd}/bin/systemctl start \
         postgresql-setup.service mautrix-discord-registration.service \
         continuwuity-smtp-uri.service continuwuity.service mautrix-discord.service \
-        tumblr-bridge.service navidrome.service audiobookshelf.service \
-        microbin.service microbin-chunk-uploader.service \
-        matrix-registration-portal.service nginx.service cloudflared-tunnel.service
+        tumblr-bridge.service matrix-registration-portal.service \
+        nginx.service cloudflared-tunnel.service
     }
 
     stop_website() {
       ${pkgs.systemd}/bin/systemctl stop \
         cloudflared-tunnel.service nginx.service matrix-registration-portal.service \
-        microbin-chunk-uploader.service microbin.service audiobookshelf.service \
-        navidrome.service tumblr-bridge.service mautrix-discord.service \
-        mautrix-discord-registration.service continuwuity.service \
-        continuwuity-smtp-uri.service postgresql-setup.service postgresql.service || true
+        continuwuity.service continuwuity-smtp-uri.service mautrix-discord.service \
+        mautrix-discord-registration.service tumblr-bridge.service \
+        postgresql-setup.service postgresql.service || true
+      stopped=0
+      for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        stopped=1
+        for unit in continuwuity.service mautrix-discord.service tumblr-bridge.service postgresql.service; do
+          if ${pkgs.systemd}/bin/systemctl is-active --quiet "$unit"; then
+            stopped=0
+          fi
+        done
+        [ "$stopped" -eq 1 ] && return 0
+        ${pkgs.coreutils}/bin/sleep 1
+      done
+      echo "website-standby-failback: Matrix services did not stop" >&2
+      return 1
     }
 
     public_up() {
@@ -231,8 +234,8 @@ let
     trap on_exit EXIT
 
     [ -e "$FLAG" ] || exit 0
-    [ -d "$ACTIVE_ROOT/var/lib/continuwuity" ] || { echo "website-standby-failback: active root is missing" >&2; exit 1; }
-    [ -d "$ACTIVE_HOME/moonburst/Music" ] || { echo "website-standby-failback: active home is missing" >&2; exit 1; }
+    [ -d "$ACTIVE_MATRIX/var/lib/continuwuity" ] || { echo "website-standby-failback: active Matrix snapshot is missing" >&2; exit 1; }
+    [ -d "$ACTIVE_MATRIX/var/lib/postgresql" ] || { echo "website-standby-failback: active Matrix database is missing" >&2; exit 1; }
 
     : > "$BUSY"
 
@@ -246,13 +249,11 @@ let
     sync_path() {
       src=$1
       dst=$2
-      owner=''${3:-}
-      args=(-aHAX --numeric-ids --delete --partial --rsync-path=/run/current-system/sw/bin/rsync -e "${pkgs.openssh}/bin/ssh $SSH_OPTS")
-      if [ -n "$owner" ]; then
-        args+=(--chown="$owner")
-      fi
       rc=0
-      "$RSYNC" "''${args[@]}" "$src/" "$CHILD:$dst/" || rc=$?
+      "$RSYNC" -aHAX --numeric-ids --delete --partial \
+        --rsync-path=/run/current-system/sw/bin/rsync \
+        -e "${pkgs.openssh}/bin/ssh $SSH_OPTS" \
+        "$src/" "$CHILD:$dst/" || rc=$?
       if [ "$rc" -ne 0 ] && [ "$rc" -ne 24 ]; then
         echo "website-standby-failback: rsync failed for $src (rc=$rc)" >&2
         return "$rc"
@@ -261,25 +262,18 @@ let
     }
 
     sync_all() {
-      sync_path "$ACTIVE_ROOT/var/lib/continuwuity" /var/lib/continuwuity
-      sync_path "$ACTIVE_ROOT/var/lib/mautrix-discord" /var/lib/mautrix-discord
-      sync_path "$ACTIVE_ROOT/var/lib/tumblr-bridge" /var/lib/tumblr-bridge
-      sync_path "$ACTIVE_ROOT/var/lib/navidrome" /var/lib/navidrome moonburst:users
-      sync_path "$ACTIVE_ROOT/var/lib/audiobookshelf" /var/lib/audiobookshelf
-      sync_path "$ACTIVE_ROOT/var/lib/postgresql" /var/lib/postgresql
-      sync_path "$ACTIVE_ROOT/var/lib/private/microbin" /var/lib/private/microbin
-      sync_path "$ACTIVE_ROOT/var/lib/microbin-storage" /var/lib/microbin-storage
-      sync_path "$ACTIVE_ROOT/var/lib/microbin-tmp" /var/lib/microbin-tmp
-      sync_path "$ACTIVE_ROOT/mnt/nvme1tb/Audio Books" "/mnt/nvme1tb/Audio Books"
-      sync_path "$ACTIVE_HOME/moonburst/Music" /home/moonburst/Music moonburst:moonburst
+      sync_path "$ACTIVE_MATRIX/var/lib/continuwuity" /var/lib/continuwuity
+      sync_path "$ACTIVE_MATRIX/var/lib/mautrix-discord" /var/lib/mautrix-discord
+      sync_path "$ACTIVE_MATRIX/var/lib/tumblr-bridge" /var/lib/tumblr-bridge
+      sync_path "$ACTIVE_MATRIX/var/lib/postgresql" /var/lib/postgresql
     }
 
     # First copy while moonbeauty still serves. Files may change during this pass;
     # the second pass runs after the services are stopped and must be consistent.
     sync_all
 
-    stop_website
     PAUSED=1
+    stop_website
     sync_all
 
     # Remove the moonbeauty role flag before childsol starts, so a moonbeauty
@@ -292,21 +286,22 @@ let
     DONE=1
     ${pkgs.coreutils}/bin/rm -f "$FLAG" "$HEALTH" "$BUSY"
     ${pkgs.systemd}/bin/systemctl stop website-standby-mount.service >/dev/null 2>&1 || true
-    for dst in /var/lib/continuwuity /var/lib/mautrix-discord /var/lib/tumblr-bridge \
-               /var/lib/navidrome /var/lib/audiobookshelf /var/lib/postgresql \
-               /var/lib/private/microbin /mnt/3TBHDD/microbin-storage \
-               /mnt/3TBHDD/microbin-tmp "/mnt/nvme1tb/Audio Books" /home/moonburst/Music; do
+    for dst in /var/lib/continuwuity /var/lib/mautrix-discord \
+               /var/lib/tumblr-bridge /var/lib/postgresql; do
       if ${pkgs.util-linux}/bin/findmnt -M "$dst" >/dev/null 2>&1; then
         ${pkgs.util-linux}/bin/umount "$dst" || true
       fi
     done
-    if [ -e "$ACTIVE_ROOT" ]; then
-      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$ACTIVE_ROOT" >/dev/null 2>&1 || true
+    if [ -e "$ACTIVE_MATRIX" ]; then
+      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$ACTIVE_MATRIX" >/dev/null 2>&1 || true
     fi
-    if [ -e "$ACTIVE_HOME" ]; then
-      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$ACTIVE_HOME" >/dev/null 2>&1 || true
+    if [ -e "$BASE/active-root" ]; then
+      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$BASE/active-root" >/dev/null 2>&1 || true
     fi
-    echo "website-standby-failback: childsol is active again" >&2
+    if [ -e "$BASE/active-home" ]; then
+      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$BASE/active-home" >/dev/null 2>&1 || true
+    fi
+    echo "website-standby-failback: childsol Matrix is active again" >&2
   '';
 
   watchdogScript = pkgs.writeShellScript "website-standby-watchdog" ''
@@ -395,9 +390,9 @@ let
   '';
 in
 {
-  # Keep the website modules on moonbeauty, but all website units stay gated
-  # until the failover marker exists.
-  imports = [ ../childsol/website ];
+  # Keep the website modules on moonbeauty, but only Matrix units run during
+  # failover. The other site units stay gated and are not started on moonbeauty.
+  imports = [ ./default.nix ];
 
   # Root key login is only allowed from the Tailscale network, and only with a key.
   services.openssh.settings.PermitRootLogin = lib.mkForce "prohibit-password";
@@ -419,13 +414,17 @@ in
     "d ${ready} 0700 root root -"
   ];
 
-  systemd.services = (lib.genAttrs websiteServices (name: {
+  systemd.services = (lib.genAttrs matrixServices (name: {
     unitConfig.ConditionPathExists = flag;
     after = [ "website-standby-mount.service" ];
     requires = [ "website-standby-mount.service" ];
+  })) // (lib.genAttrs extraWebsiteServices (name: {
+    # Non-Matrix services never run on moonbeauty during Matrix failover.
+    wantedBy = lib.mkForce [ ];
+    unitConfig.ConditionPathExists = flag;
   })) // {
     website-standby-mount = {
-      description = "Bind the promoted website snapshot into place";
+      description = "Bind the promoted Matrix snapshot into place";
       wantedBy = [ "multi-user.target" ];
       wants = [ "tailscaled-set.service" ];
       after = [ "tailscaled-set.service" ];
@@ -443,7 +442,7 @@ in
     };
 
     website-standby-promote = {
-      description = "Promote the latest complete snapshot and start the website";
+      description = "Promote the latest complete Matrix snapshot and start the Matrix stack";
       path = [ pkgs.coreutils pkgs.util-linux pkgs.btrfs-progs pkgs.systemd ];
       serviceConfig = {
         Type = "oneshot";
@@ -453,7 +452,7 @@ in
     };
 
     website-standby-failback = {
-      description = "Copy newer moonbeauty data back to childsol and return the primary role";
+      description = "Copy newer moonbeauty Matrix data back to childsol and return the primary role";
       wants = [ "tailscaled-set.service" ];
       after = [ "tailscaled-set.service" ];
       path = [ pkgs.coreutils pkgs.openssh pkgs.systemd pkgs.util-linux pkgs.findutils pkgs.btrfs-progs pkgs.rsync pkgs.bash pkgs.curl pkgs.gnugrep ];
