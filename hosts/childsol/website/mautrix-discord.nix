@@ -51,6 +51,19 @@ in
         # silently ignored here).
         login_shared_secret_map:
           "moonburst.net": ${config.sops.placeholder.matrix_double_puppet_secret}
+        # Restore Discord messages missed while the bridge was offline.
+        # -1 means fetch all messages since the last bridged message.
+        backfill:
+          forward_limits:
+            initial:
+              dm: 0
+              channel: 0
+              thread: 0
+            missed:
+              dm: -1
+              channel: -1
+              thread: -1
+          max_guild_members: -1
         # End-to-bridge encryption has to stay off: turning it on makes the
         # bridge log in as @discordbot:moonburst.net to create a crypto device,
         # and that account is deactivated on the homeserver (M_USER_DEACTIVATED),
