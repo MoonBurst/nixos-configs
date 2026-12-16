@@ -211,7 +211,7 @@ new_submit = """func (tl *TumblrLogin) submitCredentials(ctx context.Context, in
 \t}
 \tcookieMap := map[string]string{
 \t\t"cookie_header": rawCookie,
-\t\tloginFieldUserAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+\t\tloginFieldUserAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36",
 \t}
 \treturn tl.submitCookieInput(ctx, cookieMap)
 }"""
@@ -376,6 +376,21 @@ with open("pkg/connector/client.go", "r") as f:
 old_delay = "\t\tdelay := tumblrConnectRetryDelay(attempt)\n"
 assert c.count(old_delay) == 1, "tumblrConnectRetryDelay call not found in client.go"
 c = c.replace(old_delay, old_delay + "\t\tif state.Error == \"tumblr-requests-forbidden\" {\n\t\t\tdelay = jitterDuration(30*time.Minute, 5*time.Minute)\n\t\t}\n")
+
+# Use the configured browser user agent for saved logins too. Tumblr returns
+# HTTP 403 for the old Linux Chrome user agent stored by earlier logins.
+old_ua = """\tuserAgent := normalizeOptionalHeaderCredential(meta.UserAgent)
+\tif userAgent == "" {
+\t\tuserAgent = tc.Config.BrowserUserAgent()
+\t}"""
+
+new_ua = """\tuserAgent := tc.Config.BrowserUserAgent()
+\tif userAgent == "" {
+\t\tuserAgent = normalizeOptionalHeaderCredential(meta.UserAgent)
+\t}"""
+
+assert old_ua in c, "user agent selection not found in client.go"
+c = c.replace(old_ua, new_ua)
 
 with open("pkg/connector/client.go", "w") as f:
     f.write(c)
