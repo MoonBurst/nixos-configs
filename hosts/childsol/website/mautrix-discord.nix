@@ -46,11 +46,11 @@ in
         private_chat_portal_meta: true
         double_puppet_server_map:
           "moonburst.net": "http://127.0.0.1:6167"
-        # 0.7.x is the legacy bridge: this map holds the shared secret itself,
-        # not a path to it (login_shared_secret_file is a bridgev2 key and is
-        # silently ignored here).
+        # Continuwuity has no shared-secret password login, so use the separate
+        # doublepuppet appservice token. 0.7.x is the legacy bridge, so the
+        # value goes in this map with the `as_token:` prefix.
         login_shared_secret_map:
-          "moonburst.net": ${config.sops.placeholder.matrix_double_puppet_secret}
+          "moonburst.net": "as_token:${config.sops.placeholder.matrix_double_puppet_secret}"
         # Restore Discord messages missed while the bridge was offline.
         # -1 means fetch all messages since the last bridged message.
         backfill:

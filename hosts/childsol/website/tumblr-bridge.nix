@@ -536,7 +536,7 @@ in
         servers: {}
         allow_discovery: false
         secrets:
-          "moonburst.net": ${config.sops.placeholder.matrix_double_puppet_secret}
+          "moonburst.net": "as_token:${config.sops.placeholder.matrix_double_puppet_secret}"
 
       encryption:
         allow: false

@@ -1,11 +1,11 @@
 { config, pkgs, lib, unstablePkgs, ... }:
 
 let
-  puppetSecretPath = config.sops.secrets.matrix_double_puppet_secret.path;
-
-  # Both bridges publish appservice registrations that the homeserver loads.
+  # The two bridges and the double-puppet helper each have an appservice
+  # registration that the homeserver loads.
   registrationPath = "/run/discord-registration.yaml";
   tumblrRegistrationPath = "/run/tumblr-registration.yaml";
+  doublePuppetRegistrationPath = "/run/doublepuppet-registration.yaml";
 
   # lettre wants the Gmail address and app password URL-encoded inside the SMTP
   # URI, which sops cannot do, so build the URI at start-up. The file sits next
@@ -86,6 +86,7 @@ in
     "matrix_macaroon_secret" = { owner = "continuwuity"; };
     "matrix_registration_secret" = { owner = "continuwuity"; };
     "matrix_double_puppet_secret" = { owner = "continuwuity"; };
+    "matrix_double_puppet_hs_token" = { owner = "continuwuity"; };
   };
 
   sops.templates."continuwuity-env" = {
@@ -94,6 +95,25 @@ in
       CONTINUWUITY_REGISTRATION_TOKEN=${config.sops.placeholder.matrix_registration_secret}
       CONTINUWUITY_SMTP__CONNECTION_URI_FILE=/var/lib/continuwuity/smtp-uri
       CONTINUWUITY_SMTP__SENDER=${config.sops.placeholder.gmail_address_website}
+    '';
+  };
+
+  # Continuwuity has no shared-secret password login. The bridges use this
+  # second appservice's as_token to act as local users for double puppeting.
+  sops.templates."doublepuppet-registration.yaml" = {
+    path = doublePuppetRegistrationPath;
+    owner = "continuwuity";
+    content = ''
+      id: doublepuppet
+      url:
+      as_token: ${config.sops.placeholder.matrix_double_puppet_secret}
+      hs_token: ${config.sops.placeholder.matrix_double_puppet_hs_token}
+      sender_localpart: doublepuppet
+      rate_limited: false
+      namespaces:
+        users:
+          - regex: '@.*:moonburst\\.net'
+            exclusive: false
     '';
   };
 
@@ -111,7 +131,6 @@ in
         };
         max_request_size = 800000000;
         allow_registration = true;
-        login_shared_secret_file = puppetSecretPath;
         url_preview = true;
         url_preview_ip_range_blacklist = [
           "0.0.0.0/8"
@@ -132,6 +151,7 @@ in
       appservice.config_files = [
         registrationPath
         tumblrRegistrationPath
+        doublePuppetRegistrationPath
       ];
     };
   };
