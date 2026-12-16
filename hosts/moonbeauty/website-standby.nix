@@ -190,16 +190,39 @@ let
         continuwuity-smtp-uri.service postgresql-setup.service postgresql.service || true
     }
 
+    public_up() {
+      ${pkgs.curl}/bin/curl -fsS --max-time 3 \
+        https://moonburst.net/_matrix/client/versions 2>/dev/null \
+        | ${pkgs.gnugrep}/bin/grep -q '"versions"'
+    }
+
     on_exit() {
       rc=$?
       trap - EXIT
       if [ "$DONE" -ne 1 ] && [ "$rc" -ne 0 ]; then
-        echo "website-standby-failback: failed (rc=$rc); restoring moonbeauty service" >&2
+        echo "website-standby-failback: failed (rc=$rc); choosing active host" >&2
         if [ "$FLAG_REMOVED" -eq 1 ]; then
-          : > "$FLAG"
-        fi
-        if [ "$PAUSED" -eq 1 ]; then
-          start_website || true
+          up=0
+          for attempt in 1 2 3 4 5; do
+            if public_up; then
+              up=1
+              break
+            fi
+            ${pkgs.coreutils}/bin/sleep 3
+          done
+          if [ "$up" -eq 1 ]; then
+            echo "website-standby-failback: childsol is serving; leaving moonbeauty passive" >&2
+          else
+            ${pkgs.openssh}/bin/ssh $SSH_OPTS "$CHILD" /run/current-system/sw/bin/website-failback-prepare >/dev/null 2>&1 || true
+            : > "$FLAG"
+            if [ "$PAUSED" -eq 1 ]; then
+              start_website || true
+            fi
+          fi
+        else
+          if [ "$PAUSED" -eq 1 ]; then
+            start_website || true
+          fi
         fi
       fi
       ${pkgs.coreutils}/bin/rm -f "$BUSY" "$HEALTH"
@@ -215,10 +238,6 @@ let
 
     prep_rc=0
     ${pkgs.openssh}/bin/ssh $SSH_OPTS "$CHILD" /run/current-system/sw/bin/website-failback-prepare || prep_rc=$?
-    if [ "$prep_rc" -eq 3 ]; then
-      echo "website-standby-failback: childsol is already active; leaving moonbeauty active" >&2
-      exit 0
-    fi
     if [ "$prep_rc" -ne 0 ]; then
       echo "website-standby-failback: childsol prepare failed (rc=$prep_rc)" >&2
       exit 1
@@ -296,6 +315,8 @@ let
     MISSFILE=/run/website-standby-misses
     HEALTHFILE=/run/website-standby-healthy
     BUSY=/run/website-standby-failback-busy
+    PUBLIC_URL="https://moonburst.net/_matrix/client/versions"
+    INTERNET_URL="https://www.cloudflare.com/cdn-cgi/trace"
     reachable=0
     if ${pkgs.iputils}/bin/ping -c1 -W2 ${childsolHost} >/dev/null 2>&1; then
       reachable=1
@@ -312,6 +333,10 @@ let
         ${pkgs.coreutils}/bin/rm -f "$HEALTHFILE"
         exit 0
       fi
+      if ! ${pkgs.openssh}/bin/ssh ${sshOpts} root@${childsolHost} true >/dev/null 2>&1; then
+        ${pkgs.coreutils}/bin/rm -f "$HEALTHFILE"
+        exit 0
+      fi
       healthy=0
       if [ -f "$HEALTHFILE" ]; then
         healthy=$(${pkgs.coreutils}/bin/cat "$HEALTHFILE" 2>/dev/null || echo 0)
@@ -321,8 +346,8 @@ let
       esac
       healthy=$((healthy + 1))
       echo "$healthy" > "$HEALTHFILE"
-      if [ "$healthy" -lt 6 ]; then
-        echo "website-standby-watchdog: childsol is back ($healthy/6)" >&2
+      if [ "$healthy" -lt 12 ]; then
+        echo "website-standby-watchdog: childsol is back ($healthy/12)" >&2
         exit 0
       fi
       ${pkgs.coreutils}/bin/rm -f "$HEALTHFILE"
@@ -336,6 +361,22 @@ let
       exit 0
     fi
 
+    # Do not promote while moonbeauty has no Internet connection. It cannot
+    # serve publicly or judge whether childsol's site is still reachable.
+    if ! ${pkgs.curl}/bin/curl -fsS --max-time 3 "$INTERNET_URL" >/dev/null 2>&1; then
+      echo "website-standby-watchdog: moonbeauty has no Internet; not promoting" >&2
+      ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
+      exit 0
+    fi
+
+    # If the public site is still up, childsol is serving. Do not promote.
+    if ${pkgs.curl}/bin/curl -fsS --max-time 3 "$PUBLIC_URL" 2>/dev/null \
+         | ${pkgs.gnugrep}/bin/grep -q '"versions"'; then
+      echo "website-standby-watchdog: public site is up; not promoting" >&2
+      ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
+      exit 0
+    fi
+
     misses=0
     if [ -f "$MISSFILE" ]; then
       misses=$(${pkgs.coreutils}/bin/cat "$MISSFILE" 2>/dev/null || echo 0)
@@ -345,10 +386,11 @@ let
     esac
     misses=$((misses + 1))
     echo "$misses" > "$MISSFILE"
-    if [ "$misses" -lt 6 ]; then
-      echo "website-standby-watchdog: childsol unreachable ($misses/6)" >&2
+    if [ "$misses" -lt 12 ]; then
+      echo "website-standby-watchdog: childsol unreachable and public site down ($misses/12)" >&2
       exit 0
     fi
+    ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
     ${pkgs.systemd}/bin/systemctl --no-block start website-standby-promote.service
   '';
 in
@@ -414,7 +456,7 @@ in
       description = "Copy newer moonbeauty data back to childsol and return the primary role";
       wants = [ "tailscaled-set.service" ];
       after = [ "tailscaled-set.service" ];
-      path = [ pkgs.coreutils pkgs.openssh pkgs.systemd pkgs.util-linux pkgs.findutils pkgs.btrfs-progs pkgs.rsync pkgs.bash ];
+      path = [ pkgs.coreutils pkgs.openssh pkgs.systemd pkgs.util-linux pkgs.findutils pkgs.btrfs-progs pkgs.rsync pkgs.bash pkgs.curl pkgs.gnugrep ];
       serviceConfig = {
         Type = "oneshot";
         ExecStart = failbackScript;
@@ -428,11 +470,11 @@ in
       description = "Watch childsol and promote moonbeauty after a missed heartbeat";
       wants = [ "tailscaled-set.service" ];
       after = [ "tailscaled-set.service" ];
-      path = [ pkgs.coreutils pkgs.iputils pkgs.bash pkgs.systemd ];
+      path = [ pkgs.coreutils pkgs.iputils pkgs.openssh pkgs.curl pkgs.gnugrep pkgs.bash pkgs.systemd ];
       serviceConfig = {
         Type = "oneshot";
         ExecStart = watchdogScript;
-        TimeoutStartSec = "15";
+        TimeoutStartSec = "30";
       };
     };
   };

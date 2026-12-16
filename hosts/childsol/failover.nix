@@ -27,16 +27,13 @@ let
   failbackPrepareScript = pkgs.writeShellScriptBin "website-failback-prepare" ''
     set -u
     MARKER=/run/website-primary-active
-    if [ -e "$MARKER" ]; then
-      echo "website-failback-prepare: childsol is already active" >&2
-      exit 3
-    fi
     ${pkgs.systemd}/bin/systemctl stop \
       cloudflared-tunnel.service nginx.service matrix-registration-portal.service \
       microbin-chunk-uploader.service microbin.service audiobookshelf.service \
       navidrome.service tumblr-bridge.service mautrix-discord.service \
       mautrix-discord-registration.service continuwuity.service \
       continuwuity-smtp-uri.service postgresql-setup.service postgresql.service >/dev/null 2>&1 || true
+    ${pkgs.coreutils}/bin/rm -f "$MARKER" /run/website-primary-guard-paused /run/website-primary-guard-misses
     echo "website-failback-prepare: childsol is passive" >&2
     exit 0
   '';
@@ -74,6 +71,113 @@ let
       microbin-chunk-uploader.service matrix-registration-portal.service \
       nginx.service cloudflared-tunnel.service
     echo "website-failback-activate: childsol is serving" >&2
+  '';
+
+  guardScript = pkgs.writeShellScript "website-primary-guard" ''
+    set -u
+    MARKER=/run/website-primary-active
+    PAUSED=/run/website-primary-guard-paused
+    MISSFILE=/run/website-primary-guard-misses
+    PUBLIC_URL="https://moonburst.net/_matrix/client/versions"
+    INTERNET_URL="https://www.cloudflare.com/cdn-cgi/trace"
+
+    [ -e "$MARKER" ] || exit 0
+
+    stop_local() {
+      echo "website-primary-guard: class=$1; stopping childsol website" >&2
+      ${pkgs.coreutils}/bin/rm -f "$MARKER" "$PAUSED" "$MISSFILE"
+      ${pkgs.systemd}/bin/systemctl stop \
+        cloudflared-tunnel.service nginx.service matrix-registration-portal.service \
+        microbin-chunk-uploader.service microbin.service audiobookshelf.service \
+        navidrome.service tumblr-bridge.service mautrix-discord.service \
+        mautrix-discord-registration.service continuwuity.service \
+        continuwuity-smtp-uri.service postgresql-setup.service postgresql.service \
+        >/dev/null 2>&1 || true
+    }
+
+    start_local() {
+      ${pkgs.systemd}/bin/systemctl start postgresql.service
+      ${pkgs.coreutils}/bin/sleep 2
+      ${pkgs.systemd}/bin/systemctl start \
+        postgresql-setup.service mautrix-discord-registration.service \
+        continuwuity-smtp-uri.service continuwuity.service mautrix-discord.service \
+        tumblr-bridge.service navidrome.service audiobookshelf.service \
+        microbin.service microbin-chunk-uploader.service \
+        matrix-registration-portal.service nginx.service cloudflared-tunnel.service \
+        >/dev/null 2>&1 || true
+    }
+
+    if [ -e "$PAUSED" ]; then
+      # Check whether moonbeauty has taken over. Retry when Tailscale is
+      # still reconnecting before we decide to resume childsol.
+      for attempt in 1 2 3 4 5; do
+        ${pkgs.openssh}/bin/ssh ${sshOpts} root@${moonbeautyHost} \
+          "test -e /var/lib/website-standby/failover-active" >/dev/null 2>&1
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+          stop_local "moonbeauty-active"
+          exit 0
+        fi
+        if [ "$rc" -eq 1 ]; then
+          break
+        fi
+        ${pkgs.coreutils}/bin/sleep 3
+      done
+
+      if ! ${pkgs.curl}/bin/curl -fsS --max-time 3 "$INTERNET_URL" >/dev/null 2>&1; then
+        exit 0
+      fi
+
+      # If the public site is already up, moonbeauty is serving. Stay passive.
+      if ${pkgs.curl}/bin/curl -fsS --max-time 3 "$PUBLIC_URL" 2>/dev/null \
+           | ${pkgs.gnugrep}/bin/grep -q '"versions"'; then
+        stop_local "moonbeauty-public"
+        exit 0
+      fi
+
+      ${pkgs.coreutils}/bin/rm -f "$PAUSED" "$MISSFILE"
+      start_local
+      echo "website-primary-guard: Internet is back; resuming childsol website" >&2
+      exit 0
+    fi
+
+    # If moonbeauty reports that it has taken over, stop immediately.
+    ${pkgs.openssh}/bin/ssh ${sshOpts} root@${moonbeautyHost} \
+      "test -e /var/lib/website-standby/failover-active" >/dev/null 2>&1
+    if [ "$?" -eq 0 ]; then
+      stop_local "moonbeauty-active"
+      exit 0
+    fi
+
+    # If childsol loses Internet access, pause writes before moonbeauty promotes.
+    if ${pkgs.curl}/bin/curl -fsS --max-time 3 "$INTERNET_URL" >/dev/null 2>&1; then
+      ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
+      exit 0
+    fi
+
+    misses=0
+    if [ -f "$MISSFILE" ]; then
+      misses=$(${pkgs.coreutils}/bin/cat "$MISSFILE" 2>/dev/null || echo 0)
+    fi
+    case "$misses" in
+      ""|*[!0-9]*) misses=0 ;;
+    esac
+    misses=$((misses + 1))
+    echo "$misses" > "$MISSFILE"
+    if [ "$misses" -lt 6 ]; then
+      exit 0
+    fi
+
+    ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
+    ${pkgs.systemd}/bin/systemctl stop \
+      cloudflared-tunnel.service nginx.service matrix-registration-portal.service \
+      microbin-chunk-uploader.service microbin.service audiobookshelf.service \
+      navidrome.service tumblr-bridge.service mautrix-discord.service \
+      mautrix-discord-registration.service continuwuity.service \
+      continuwuity-smtp-uri.service postgresql-setup.service postgresql.service \
+      >/dev/null 2>&1 || true
+    : > "$PAUSED"
+    echo "website-primary-guard: Internet is unreachable; childsol website paused" >&2
   '';
 
   primaryGateScript = pkgs.writeShellScript "website-primary-gate" ''
@@ -209,7 +313,8 @@ in
 
   # At boot decide whether childsol or moonbeauty should serve the sites.
   # If moonbeauty is already serving (failover marker or live public site),
-  # childsol keeps its website units stopped until a manual failback.
+  # childsol keeps its website units stopped until moonbeauty fails back
+  # with a fresh copy of the data.
   systemd.services = {
     website-primary-gate = {
       description = "Decide whether childsol runs the website stack";
@@ -241,12 +346,35 @@ in
         IOSchedulingClass = "idle";
       };
     };
+
+    website-primary-guard = {
+      description = "Fence childsol when moonbeauty is active or the Internet is gone";
+      wants = [ "tailscaled-set.service" ];
+      after = [ "tailscaled-set.service" ];
+      path = [ pkgs.coreutils pkgs.openssh pkgs.curl pkgs.gnugrep pkgs.systemd pkgs.bash ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = guardScript;
+        TimeoutStartSec = "60";
+      };
+    };
   } // lib.genAttrs websiteServices (name: {
     # Services wait for the gate and only start when it allowed childsol.
     unitConfig.ConditionPathExists = "/run/website-primary-active";
     after = [ "website-primary-gate.service" ];
     requires = [ "website-primary-gate.service" ];
   });
+
+  systemd.timers.website-primary-guard = {
+    description = "Check childsol role and Internet every 10 seconds";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      Unit = "website-primary-guard.service";
+      OnBootSec = "30s";
+      OnUnitActiveSec = "10s";
+      AccuracySec = "2s";
+    };
+  };
 
   systemd.timers.website-replication = {
     description = "Replicate website data every minute";
