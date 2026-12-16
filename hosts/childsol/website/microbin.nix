@@ -13,7 +13,7 @@ let
   tmpDir            = if config.networking.hostName == "childsol"
                       then "/var/lib/microbin-tmp"
                       else "/mnt/3TBHDD/microbin-tmp";
-  shareApprover     = "http://192.168.12.196:8088";
+  shareApprover     = "http://moonbeauty:8088";
 
   accentBlue        = "#003399";
   accentYellow      = "#F7F700";

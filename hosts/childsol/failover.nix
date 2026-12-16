@@ -19,7 +19,7 @@ let
   ];
   websiteUnits = map (name: "${name}.service") websiteServices;
 
-  moonbeautyHost = "192.168.12.196";
+  moonbeautyHost = "moonbeauty";
   moonbeautyHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEYK26igcXy3uSzfdZcG2prior2bY92b2YNjyWYn4QlO root@nixos";
   sshKey = "/etc/ssh/ssh_host_ed25519_key";
   sshOpts = "-i ${sshKey} -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=4 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/ssh/ssh_known_hosts";
@@ -193,15 +193,15 @@ in
   # decrypts with its SSH host key (added as a recipient in .sops.yaml).
   sops.age.keyFile = lib.mkForce null;
 
-  # Root key login is only allowed from moonbeauty, and only with a key.
+  # Root key login is only allowed from the Tailscale network, and only with a key.
   services.openssh.settings.PermitRootLogin = lib.mkForce "prohibit-password";
   users.users.root.openssh.authorizedKeys.keys = [
-    "from=\"${moonbeautyHost}\" ${moonbeautyHostKey}"
+    "from=\"100.64.0.0/10,fd7a:115c:a1e0::/48\" ${moonbeautyHostKey}"
   ];
 
   # Let root on childsol reach moonbeauty for replication and the role gate.
   programs.ssh.knownHosts.moonbeauty-failover = {
-    hostNames = [ moonbeautyHost "moonbeauty" ];
+    hostNames = [ moonbeautyHost ];
     publicKey = moonbeautyHostKey;
   };
 
@@ -214,8 +214,8 @@ in
     website-primary-gate = {
       description = "Decide whether childsol runs the website stack";
       wantedBy = [ "multi-user.target" ];
-      wants = [ "network-online.target" ];
-      after = [ "network-online.target" ];
+      wants = [ "network-online.target" "tailscaled-set.service" ];
+      after = [ "network-online.target" "tailscaled-set.service" ];
       before = websiteUnits;
       path = [ pkgs.coreutils pkgs.openssh pkgs.curl pkgs.gnugrep ];
       serviceConfig = {

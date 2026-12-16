@@ -19,7 +19,7 @@ let
   ];
   websiteUnits = map (name: "${name}.service") websiteServices;
 
-  childsolIp = "192.168.12.52";
+  childsolHost = "childsol";
   childsolHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMbp080Lq55pFwkQTWEwm1QHad+G0MoCmjtxa+9+EbEy root@nixos";
   sshKey = "/etc/ssh/ssh_host_ed25519_key";
   sshOpts = "-i ${sshKey} -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/ssh/ssh_known_hosts";
@@ -164,7 +164,7 @@ let
     ACTIVE_HOME="$BASE/active-home"
     SSH_OPTS="${sshOpts}"
     RSYNC="${pkgs.rsync}/bin/rsync"
-    CHILD="root@${childsolIp}"
+    CHILD="root@${childsolHost}"
 
     PAUSED=0
     FLAG_REMOVED=0
@@ -297,9 +297,9 @@ let
     HEALTHFILE=/run/website-standby-healthy
     BUSY=/run/website-standby-failback-busy
     reachable=0
-    if ${pkgs.iputils}/bin/ping -c1 -W2 ${childsolIp} >/dev/null 2>&1; then
+    if ${pkgs.iputils}/bin/ping -c1 -W2 ${childsolHost} >/dev/null 2>&1; then
       reachable=1
-    elif ${pkgs.coreutils}/bin/timeout 2 ${pkgs.bash}/bin/bash -c 'exec 3<>/dev/tcp/${childsolIp}/22' >/dev/null 2>&1; then
+    elif ${pkgs.coreutils}/bin/timeout 2 ${pkgs.bash}/bin/bash -c 'exec 3<>/dev/tcp/${childsolHost}/22' >/dev/null 2>&1; then
       reachable=1
     fi
 
@@ -357,15 +357,15 @@ in
   # until the failover marker exists.
   imports = [ ../childsol/website ];
 
-  # Root key login is only allowed from childsol, and only with a key.
+  # Root key login is only allowed from the Tailscale network, and only with a key.
   services.openssh.settings.PermitRootLogin = lib.mkForce "prohibit-password";
   users.users.root.openssh.authorizedKeys.keys = [
-    "from=\"${childsolIp}\" ${childsolHostKey}"
+    "from=\"100.64.0.0/10,fd7a:115c:a1e0::/48\" ${childsolHostKey}"
   ];
 
   # Root SSH from moonbeauty to childsol is used only for automatic failback.
   programs.ssh.knownHosts.childsol-failover = {
-    hostNames = [ childsolIp "childsol" ];
+    hostNames = [ childsolHost ];
     publicKey = childsolHostKey;
   };
 
@@ -385,6 +385,8 @@ in
     website-standby-mount = {
       description = "Bind the promoted website snapshot into place";
       wantedBy = [ "multi-user.target" ];
+      wants = [ "tailscaled-set.service" ];
+      after = [ "tailscaled-set.service" ];
       before = websiteUnits;
       unitConfig = {
         ConditionPathExists = flag;
@@ -410,6 +412,8 @@ in
 
     website-standby-failback = {
       description = "Copy newer moonbeauty data back to childsol and return the primary role";
+      wants = [ "tailscaled-set.service" ];
+      after = [ "tailscaled-set.service" ];
       path = [ pkgs.coreutils pkgs.openssh pkgs.systemd pkgs.util-linux pkgs.findutils pkgs.btrfs-progs pkgs.rsync pkgs.bash ];
       serviceConfig = {
         Type = "oneshot";
@@ -422,6 +426,8 @@ in
 
     website-standby-watchdog = {
       description = "Watch childsol and promote moonbeauty after a missed heartbeat";
+      wants = [ "tailscaled-set.service" ];
+      after = [ "tailscaled-set.service" ];
       path = [ pkgs.coreutils pkgs.iputils pkgs.bash pkgs.systemd ];
       serviceConfig = {
         Type = "oneshot";

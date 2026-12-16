@@ -25,7 +25,7 @@
   # 2. The miner web UIs have no authentication, so they are deliberately NOT
   # opened in the firewall: from the LAN they are unreachable. tailscale0 is a
   # trusted interface, so the UIs stay usable from your own devices at
-  # http://100.126.102.63:5800 (MoonBurst) and :5801 (Berrydrop).
+  # http://moonbeauty:5800 (MoonBurst) and :5801 (Berrydrop).
 
   # 2b. No Twitch password on disk. The web UI saves whatever you type into
   # config.json, so a password entered once would sit there in cleartext across

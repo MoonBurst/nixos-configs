@@ -48,8 +48,8 @@
         export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
       fi
 
-      zstyle ':completion:*:*:ssh:*:hosts' hosts moonbeauty lunarchild
-      zstyle ':completion:*:*:scp:*:hosts' hosts moonbeauty lunarchild
+      zstyle ':completion:*:*:ssh:*:hosts' hosts moonbeauty childsol lunarchild
+      zstyle ':completion:*:*:scp:*:hosts' hosts moonbeauty childsol lunarchild
       zstyle ':completion:*:ssh:*' users ' '
       zstyle ':completion:*:*:ssh:*:*' tag-order hosts
 

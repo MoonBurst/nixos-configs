@@ -56,6 +56,7 @@
 
   # --- Tailscale Private Network (Global Remote Access) ---
   services.tailscale.enable = true;
+  services.tailscale.extraSetFlags = [ "--accept-dns=true" ];
   networking.firewall.trustedInterfaces = [ "tailscale0" ];
 
   # --- Local Network Autodiscovery (mDNS Fallback) ---
@@ -74,11 +75,15 @@
     startAgent = false;
     extraConfig = ''
       Host moonbeauty
-        HostName 100.126.102.63
+        HostName moonbeauty
+        User moonburst
+
+      Host childsol
+        HostName childsol
         User moonburst
 
       Host lunarchild
-        HostName 100.81.66.61
+        HostName lunarchild
         User moonburst
     '';
   };

@@ -1,7 +1,7 @@
 { config, pkgs, lib, ... }:
 
 let
-  moonbeautyHost = "192.168.12.196";
+  moonbeautyHost = "moonbeauty";
   sshOpts = "-i /etc/ssh/ssh_host_ed25519_key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=4 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/ssh/ssh_known_hosts";
 
   # Notify every logged-in desktop session on this host.

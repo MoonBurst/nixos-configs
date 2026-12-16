@@ -181,8 +181,8 @@ if __name__ == "__main__":
 in
 {
   # Runs on moonbeauty so notify-send can show the approval prompt on the
-  # desktop. Only the wired LAN interface opens this port for childsol.
-  networking.firewall.interfaces.enp34s0.allowedTCPPorts = [ 8088 ];
+  # desktop. The common firewall trusts tailscale0, so childsol reaches this
+  # port over Tailscale only.
 
   systemd.services.share-approver = {
     description = "Interactive Desktop Approval Daemon for Large File Uploads";
