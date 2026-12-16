@@ -12,7 +12,7 @@
       ll = "ls -l";
       ".." = "cd ..";
 
-      restore_from_git = "cd ~/nix && git fetch origin && git reset --hard origin/main && sudo nixos-rebuild switch --flake . && mkdir -p -m 700 ~/.local/share/gnupg && (sops -d --extract '[\"gpg_private_key\"]' secrets.yaml | gpg --import || echo 'Warning: Could not import GPG key.') && (sops -d pass-backup.enc | tar -xz -C ~/.local/share || echo 'Warning: Could not restore password store backup.') && (echo '🔒 Decrypting and restoring plain-text quickshell resources folder...' && cd ~/Projects/quickshell && rm -rf ./resources && sops -d ~/nix/resources.tar | tar -xf - || echo 'Warning: Failed to decrypt resources archive.')";
+      restore_from_git = "cd ~/nix && git fetch origin && git reset --hard origin/main && sudo nixos-rebuild switch --flake . && mkdir -p -m 700 ~/.local/share/gnupg && (sops -d --extract '[\"gpg_private_key\"]' secrets.yaml | gpg --import || echo 'Warning: Could not import GPG key.') && (echo '🔒 Restoring moonbeauty settings, avatars, and password store...' && sops -d resources.tar | tar -xf - -C ~ || echo 'Warning: Failed to restore backup archive.')";
 
       nix-switch = "sudo nixos-rebuild switch --flake ~/nix";
       wallpaper = "/home/moonburst/nix/hosts/common/scripts/wallpaper.sh";
@@ -64,39 +64,26 @@
 
         local AGE_KEY="$HOME/.config/sops/age/moon_keys.txt"
 
-        local QS_PROJECT_PATH="$HOME/projects/quickshell"
-        if [ -d "$QS_PROJECT_PATH/resources" ]; then
+        local MOONBEAUTY_SETTINGS="$HOME/.config/moonbeauty/settings.json"
+        if [ -f "$MOONBEAUTY_SETTINGS" ]; then
           if [ -f "$AGE_KEY" ]; then
-            echo "🔐 Automatically encrypting and updating local resources.tar archive snapshot..."
-            local TEMP_QS_TAR="$HOME/qs-resources-temp.tar"
-
-            # Pack from Projects and output your secure archive straight to your nix folder root
-            tar -cf "$TEMP_QS_TAR" -C "$QS_PROJECT_PATH" resources && \
-            sops --encrypt --age $(age-keygen -y "$AGE_KEY") "$TEMP_QS_TAR" > "$FLAKE_PATH/resources.tar" && \
-            rm "$TEMP_QS_TAR"
-            echo "Quickshell resources archive backup complete."
+            if bash "$FLAKE_PATH/hosts/common/scripts/backup-moonbeauty.sh"; then
+              if ! git -C "$FLAKE_PATH" diff --quiet -- resources.tar; then
+                git -C "$FLAKE_PATH" add resources.tar && \
+                  git -C "$FLAKE_PATH" commit -m "update encrypted backup archive" -- resources.tar || \
+                  echo "Warning: Failed to commit resources.tar."
+              fi
+              local AHEAD=$(git -C "$FLAKE_PATH" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
+              if [ "$AHEAD" -gt 0 ]; then
+                git -C "$FLAKE_PATH" push origin main || \
+                  echo "Warning: Failed to push resources.tar."
+              fi
+            else
+              echo "Warning: Moonbeauty backup failed."
+            fi
           else
-            echo "Warning: Age key '$AGE_KEY' not found. Skipping quickshell resource backup."
+            echo "Warning: Age key '$AGE_KEY' not found. Skipping moonbeauty backup."
           fi
-        fi
-
-        # --- Backup password store if it exists ---
-        local PASS_DIR="$HOME/.local/share/pass"
-
-        if [ -d "$PASS_DIR" ]; then
-          if [ -f "$AGE_KEY" ]; then
-            echo "Backing up password store securely..."
-            local TEMP_TAR="$HOME/pass-temp.tar.gz"
-
-            tar -czf "$TEMP_TAR" -C "$HOME/.local/share" pass && \
-            sops --encrypt --age $(age-keygen -y "$AGE_KEY") "$TEMP_TAR" > "$FLAKE_PATH/pass-backup.enc" && \
-            rm "$TEMP_TAR"
-            echo "Password store backup complete."
-          else
-            echo "Warning: Age key '$AGE_KEY' not found. Skipping password backup."
-          fi
-        else
-          echo "Warning: Password store '$PASS_DIR' not found. Skipping password backup."
         fi
 
         echo "Rebuilding and switching NixOS configuration..."
