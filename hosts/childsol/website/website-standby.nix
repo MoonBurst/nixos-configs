@@ -30,6 +30,7 @@ let
   base = "/var/lib/website-standby";
   snapshots = "${base}/snapshots";
   ready = "${base}/ready";
+  fenced = "${base}/fenced";
   flag = "${base}/failover-active";
 
   receiveScript = pkgs.writeShellScriptBin "website-standby-receive" ''
@@ -39,35 +40,53 @@ let
   finalizeScript = pkgs.writeShellScriptBin "website-standby-finalize" ''
     set -eu
     READY=${ready}
+    FENCED=${fenced}
     SNAPS=${snapshots}
     NAME="$1"
-    if [ ! -d "$SNAPS/matrix-$NAME" ]; then
-      echo "website-standby-finalize: Matrix snapshot matrix-$NAME is missing" >&2
+    MODE=normal
+    if [ "$#" -ge 2 ]; then
+      MODE="$2"
+    fi
+    if [ -d "$SNAPS/$NAME" ]; then
+      :
+    elif [ -d "$SNAPS/matrix-$NAME" ]; then
+      :
+    else
+      echo "website-standby-finalize: Matrix snapshot $NAME is missing" >&2
       exit 1
     fi
-    ${pkgs.coreutils}/bin/mkdir -p "$READY"
+    ${pkgs.coreutils}/bin/mkdir -p "$READY" "$FENCED"
     ${pkgs.coreutils}/bin/touch "$READY/$NAME"
+    if [ "$MODE" = "fenced" ]; then
+      ${pkgs.coreutils}/bin/touch "$FENCED/$NAME"
+    else
+      # A normal snapshot means childsol is active. Remove stale fence markers.
+      ${pkgs.coreutils}/bin/rm -f "$FENCED"/*
+    fi
 
-    # Keep only the three newest complete snapshots on the standby.
-    cd "$READY"
-    for old in $(${pkgs.coreutils}/bin/ls -1 | ${pkgs.coreutils}/bin/sort -r | ${pkgs.coreutils}/bin/tail -n +4); do
-      ${pkgs.coreutils}/bin/rm -f "$READY/$old"
-      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$SNAPS/matrix-$old" >/dev/null 2>&1 || true
-      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$SNAPS/root-$old" >/dev/null 2>&1 || true
-      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$SNAPS/home-$old" >/dev/null 2>&1 || true
+    # Once the first btrbk snapshot is complete, remove old-format copies.
+    case "$NAME" in
+      matrix.*)
+        for legacy in "$SNAPS"/matrix-* "$SNAPS"/root-* "$SNAPS"/home-*; do
+          [ -e "$legacy" ] || continue
+          ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$legacy" >/dev/null 2>&1 || true
+        done
+        ;;
+    esac
+
+    # Drop ready and fence markers for snapshots btrbk has already removed.
+    for marker in "$READY"/*; do
+      [ -e "$marker" ] || continue
+      marker_name=$(${pkgs.coreutils}/bin/basename "$marker")
+      if [ ! -d "$SNAPS/$marker_name" ] && [ ! -d "$SNAPS/matrix-$marker_name" ]; then
+        ${pkgs.coreutils}/bin/rm -f "$marker"
+      fi
     done
-
-    # Remove partial receives that have no complete marker.
-    for snap in "$SNAPS"/matrix-* "$SNAPS"/root-* "$SNAPS"/home-*; do
-      [ -e "$snap" ] || continue
-      snapbase=$(${pkgs.coreutils}/bin/basename "$snap")
-      case "$snapbase" in
-        matrix-*) n="''${snapbase#matrix-}" ;;
-        root-*) n="''${snapbase#root-}" ;;
-        home-*) n="''${snapbase#home-}" ;;
-      esac
-      if [ ! -f "$READY/$n" ]; then
-        ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$snap" >/dev/null 2>&1 || true
+    for marker in "$FENCED"/*; do
+      [ -e "$marker" ] || continue
+      marker_name=$(${pkgs.coreutils}/bin/basename "$marker")
+      if [ ! -d "$SNAPS/$marker_name" ] && [ ! -d "$SNAPS/matrix-$marker_name" ]; then
+        ${pkgs.coreutils}/bin/rm -f "$marker"
       fi
     done
   '';
@@ -77,8 +96,16 @@ let
     FLAG=${flag}
     ACTIVE=${base}/active-matrix
     [ -e "$FLAG" ] || exit 0
-    if [ ! -d "$ACTIVE/var/lib/continuwuity" ] || [ ! -d "$ACTIVE/var/lib/postgresql" ]; then
+    if [ -d "$ACTIVE/continuwuity" ]; then
+      ACTIVE_DIR="$ACTIVE"
+    elif [ -d "$ACTIVE/var/lib/continuwuity" ]; then
+      ACTIVE_DIR="$ACTIVE/var/lib"
+    else
       echo "website-standby-mount: active Matrix snapshot is missing" >&2
+      exit 1
+    fi
+    if [ ! -d "$ACTIVE_DIR/continuwuity" ] || [ ! -d "$ACTIVE_DIR/postgresql" ]; then
+      echo "website-standby-mount: active Matrix snapshot is incomplete" >&2
       exit 1
     fi
 
@@ -91,28 +118,89 @@ let
       fi
     }
 
-    bind_mount "$ACTIVE/var/lib/continuwuity" /var/lib/continuwuity
-    bind_mount "$ACTIVE/var/lib/mautrix-discord" /var/lib/mautrix-discord
-    bind_mount "$ACTIVE/var/lib/tumblr-bridge" /var/lib/tumblr-bridge
-    bind_mount "$ACTIVE/var/lib/postgresql" /var/lib/postgresql
+    bind_mount "$ACTIVE_DIR/continuwuity" /var/lib/continuwuity
+    bind_mount "$ACTIVE_DIR/mautrix-discord" /var/lib/mautrix-discord
+    bind_mount "$ACTIVE_DIR/tumblr-bridge" /var/lib/tumblr-bridge
+    bind_mount "$ACTIVE_DIR/postgresql" /var/lib/postgresql
     echo "website-standby-mount: Matrix bind mounts ready" >&2
   '';
 
-  promoteScript = pkgs.writeShellScript "website-standby-promote" ''
+  promoteScript = pkgs.writeShellScriptBin "website-standby-promote" ''
     set -eu
     BASE=${base}
     SNAPS=${snapshots}
     READY=${ready}
+    FENCED=${fenced}
     FLAG=${flag}
+    REQUEST=/run/website-standby-promote-request
     ACTIVE_MATRIX="$BASE/active-matrix"
+    FORCE=0
+    if [ "$#" -gt 0 ] && [ "$1" = "--force" ]; then
+      FORCE=1
+    fi
+    cleanup_request() { ${pkgs.coreutils}/bin/rm -f "$REQUEST"; }
+    trap cleanup_request EXIT
 
-    latest=$(${pkgs.coreutils}/bin/ls -1 "$READY" 2>/dev/null | ${pkgs.coreutils}/bin/sort | ${pkgs.coreutils}/bin/tail -n 1 || true)
-    if [ -z "$latest" ]; then
-      echo "website-standby-promote: no complete snapshot is ready" >&2
+    exec 9>/run/website-standby-role.lock
+    if ! ${pkgs.util-linux}/bin/flock -w 15 9; then
+      echo "website-standby-promote: role lock is busy" >&2
       exit 1
     fi
-    if [ ! -d "$SNAPS/matrix-$latest" ]; then
+
+    if [ -e "$FLAG" ]; then
+      echo "website-standby-promote: moonbeauty is already active" >&2
+      exit 0
+    fi
+
+    latest=""
+    if [ "$FORCE" -eq 0 ]; then
+      for marker in $(${pkgs.coreutils}/bin/ls -1 "$FENCED" 2>/dev/null | ${pkgs.coreutils}/bin/sort); do
+        if { [ -d "$SNAPS/$marker" ] || [ -d "$SNAPS/matrix-$marker" ]; } && [ -e "$READY/$marker" ]; then
+          latest="$marker"
+        fi
+      done
+      if [ -z "$latest" ]; then
+        if [ -e "$REQUEST" ]; then
+          # Childsol has been down for 60 seconds. Verify that moonbeauty can
+          # still serve and that the public site is still down.
+          if ! ${pkgs.curl}/bin/curl -fsS --max-time 3 "https://www.cloudflare.com/cdn-cgi/trace" >/dev/null 2>&1; then
+            echo "website-standby-promote: moonbeauty has no Internet; refusing timeout promote" >&2
+            exit 1
+          fi
+          if ${pkgs.curl}/bin/curl -fsS --max-time 3 "https://moonburst.net/_matrix/client/versions" 2>/dev/null \
+               | ${pkgs.gnugrep}/bin/grep -q '"versions"'; then
+            echo "website-standby-promote: public site is up; refusing timeout promote" >&2
+            exit 1
+          fi
+          latest=$(${pkgs.coreutils}/bin/ls -1 "$READY" 2>/dev/null | ${pkgs.coreutils}/bin/sort | ${pkgs.coreutils}/bin/tail -n 1 || true)
+          if [ -z "$latest" ]; then
+            echo "website-standby-promote: no complete snapshot is ready" >&2
+            exit 1
+          fi
+          echo "website-standby-promote: childsol down for 60 seconds; promoting latest ready snapshot $latest" >&2
+        else
+          echo "website-standby-promote: no confirmed fence snapshot from childsol; refusing to promote" >&2
+          exit 1
+        fi
+      fi
+    else
+      latest=$(${pkgs.coreutils}/bin/ls -1 "$READY" 2>/dev/null | ${pkgs.coreutils}/bin/sort | ${pkgs.coreutils}/bin/tail -n 1 || true)
+      if [ -z "$latest" ]; then
+        echo "website-standby-promote: no complete snapshot is ready" >&2
+        exit 1
+      fi
+      echo "website-standby-promote: FORCE requested by operator" >&2
+    fi
+    if [ -d "$SNAPS/$latest" ]; then
+      SNAP_NAME="$latest"
+    elif [ -d "$SNAPS/matrix-$latest" ]; then
+      SNAP_NAME="matrix-$latest"
+    else
       echo "website-standby-promote: Matrix snapshot $latest is incomplete" >&2
+      exit 1
+    fi
+    if [ ! -d "$SNAPS/$SNAP_NAME/continuwuity" ] && [ ! -d "$SNAPS/$SNAP_NAME/var/lib/continuwuity" ]; then
+      echo "website-standby-promote: Matrix snapshot $SNAP_NAME has no Matrix data" >&2
       exit 1
     fi
 
@@ -133,10 +221,11 @@ let
       ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$BASE/active-home" >/dev/null 2>&1 || true
     fi
 
-    ${pkgs.btrfs-progs}/bin/btrfs subvolume snapshot "$SNAPS/matrix-$latest" "$ACTIVE_MATRIX"
+    ${pkgs.btrfs-progs}/bin/btrfs subvolume snapshot "$SNAPS/$SNAP_NAME" "$ACTIVE_MATRIX"
 
     ${pkgs.coreutils}/bin/rm -f /run/website-standby-misses
     : > "$FLAG"
+    ${pkgs.coreutils}/bin/rm -f "$FENCED"/*
     ${pkgs.systemd}/bin/systemctl start website-standby-mount.service
     ${pkgs.systemd}/bin/systemctl start postgresql.service
     ${pkgs.coreutils}/bin/sleep 2
@@ -144,13 +233,56 @@ let
       mautrix-discord-registration.service continuwuity-smtp-uri.service \
       continuwuity.service mautrix-discord.service tumblr-bridge.service \
       matrix-registration-portal.service nginx.service cloudflared-tunnel.service
-    echo "website-standby-promote: promoted Matrix snapshot $latest" >&2
+    echo "website-standby-promote: promoted Matrix snapshot $SNAP_NAME" >&2
+  '';
+
+  resumeCheckScript = pkgs.writeShellScriptBin "website-standby-resume-check" ''
+    set -u
+    FLAG=${flag}
+    FENCED=${fenced}
+    REQUEST=/run/website-standby-promote-request
+    PUBLIC_URL="https://moonburst.net/_matrix/client/versions"
+    INTERNET_URL="https://www.cloudflare.com/cdn-cgi/trace"
+
+    exec 9>/run/website-standby-role.lock
+    if ! ${pkgs.util-linux}/bin/flock -w 15 9; then
+      echo wait
+      exit 0
+    fi
+    if [ -e "$FLAG" ]; then
+      echo active
+      exit 0
+    fi
+    if ${pkgs.systemd}/bin/systemctl is-active --quiet website-standby-promote.service \
+       || ${pkgs.systemd}/bin/systemctl is-active --quiet website-standby-failback.service \
+       || [ -e "$REQUEST" ]; then
+      echo wait
+      exit 0
+    fi
+    if [ -z "$(${pkgs.coreutils}/bin/ls -1 "$FENCED" 2>/dev/null || true)" ]; then
+      echo resume
+      exit 0
+    fi
+    # If moonbeauty has Internet and the public site is down, keep childsol
+    # fenced so moonbeauty can promote from the confirmed fence snapshot.
+    if ${pkgs.curl}/bin/curl -fsS --max-time 3 "$INTERNET_URL" >/dev/null 2>&1; then
+      if ! ${pkgs.curl}/bin/curl -fsS --max-time 3 "$PUBLIC_URL" 2>/dev/null \
+           | ${pkgs.gnugrep}/bin/grep -q '"versions"'; then
+        echo wait
+        exit 0
+      fi
+    fi
+    # Moonbeauty cannot promote. Clear the fence and let childsol resume.
+    ${pkgs.coreutils}/bin/rm -f "$FENCED"/* /run/website-standby-misses
+    echo resume
+    exit 0
   '';
 
   failbackScript = pkgs.writeShellScript "website-standby-failback" ''
     set -Eeuo pipefail
     BASE=${base}
     FLAG=${flag}
+    FENCED=${fenced}
     BUSY=/run/website-standby-failback-busy
     HEALTH=/run/website-standby-healthy
     ACTIVE_MATRIX="$BASE/active-matrix"
@@ -234,8 +366,13 @@ let
     trap on_exit EXIT
 
     [ -e "$FLAG" ] || exit 0
-    [ -d "$ACTIVE_MATRIX/var/lib/continuwuity" ] || { echo "website-standby-failback: active Matrix snapshot is missing" >&2; exit 1; }
-    [ -d "$ACTIVE_MATRIX/var/lib/postgresql" ] || { echo "website-standby-failback: active Matrix database is missing" >&2; exit 1; }
+    if [ -d "$ACTIVE_MATRIX/continuwuity" ]; then
+      ACTIVE_DIR="$ACTIVE_MATRIX"
+    else
+      ACTIVE_DIR="$ACTIVE_MATRIX/var/lib"
+    fi
+    [ -d "$ACTIVE_DIR/continuwuity" ] || { echo "website-standby-failback: active Matrix snapshot is missing" >&2; exit 1; }
+    [ -d "$ACTIVE_DIR/postgresql" ] || { echo "website-standby-failback: active Matrix database is missing" >&2; exit 1; }
 
     : > "$BUSY"
 
@@ -262,10 +399,10 @@ let
     }
 
     sync_all() {
-      sync_path "$ACTIVE_MATRIX/var/lib/continuwuity" /var/lib/continuwuity
-      sync_path "$ACTIVE_MATRIX/var/lib/mautrix-discord" /var/lib/mautrix-discord
-      sync_path "$ACTIVE_MATRIX/var/lib/tumblr-bridge" /var/lib/tumblr-bridge
-      sync_path "$ACTIVE_MATRIX/var/lib/postgresql" /var/lib/postgresql
+      sync_path "$ACTIVE_DIR/continuwuity" /var/lib/continuwuity
+      sync_path "$ACTIVE_DIR/mautrix-discord" /var/lib/mautrix-discord
+      sync_path "$ACTIVE_DIR/tumblr-bridge" /var/lib/tumblr-bridge
+      sync_path "$ACTIVE_DIR/postgresql" /var/lib/postgresql
     }
 
     # First copy while moonbeauty still serves. Files may change during this pass;
@@ -285,6 +422,7 @@ let
 
     DONE=1
     ${pkgs.coreutils}/bin/rm -f "$FLAG" "$HEALTH" "$BUSY"
+    ${pkgs.coreutils}/bin/rm -f "$FENCED"/*
     ${pkgs.systemd}/bin/systemctl stop website-standby-mount.service >/dev/null 2>&1 || true
     for dst in /var/lib/continuwuity /var/lib/mautrix-discord \
                /var/lib/tumblr-bridge /var/lib/postgresql; do
@@ -307,6 +445,8 @@ let
   watchdogScript = pkgs.writeShellScript "website-standby-watchdog" ''
     set -u
     FLAG=${flag}
+    FENCED=${fenced}
+    REQUEST=/run/website-standby-promote-request
     MISSFILE=/run/website-standby-misses
     HEALTHFILE=/run/website-standby-healthy
     BUSY=/run/website-standby-failback-busy
@@ -320,7 +460,7 @@ let
     fi
 
     if [ -e "$FLAG" ]; then
-      ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
+      ${pkgs.coreutils}/bin/rm -f "$MISSFILE" "$REQUEST"
       if [ -e "$BUSY" ] || ${pkgs.systemd}/bin/systemctl is-active --quiet website-standby-failback.service; then
         exit 0
       fi
@@ -341,8 +481,8 @@ let
       esac
       healthy=$((healthy + 1))
       echo "$healthy" > "$HEALTHFILE"
-      if [ "$healthy" -lt 12 ]; then
-        echo "website-standby-watchdog: childsol is back ($healthy/12)" >&2
+      if [ "$healthy" -lt 6 ]; then
+        echo "website-standby-watchdog: childsol is back ($healthy/6)" >&2
         exit 0
       fi
       ${pkgs.coreutils}/bin/rm -f "$HEALTHFILE"
@@ -351,8 +491,7 @@ let
     fi
 
     ${pkgs.coreutils}/bin/rm -f "$HEALTHFILE"
-    if [ "$reachable" -eq 1 ]; then
-      ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
+    if ${pkgs.systemd}/bin/systemctl is-active --quiet website-standby-promote.service; then
       exit 0
     fi
 
@@ -360,18 +499,26 @@ let
     # serve publicly or judge whether childsol's site is still reachable.
     if ! ${pkgs.curl}/bin/curl -fsS --max-time 3 "$INTERNET_URL" >/dev/null 2>&1; then
       echo "website-standby-watchdog: moonbeauty has no Internet; not promoting" >&2
-      ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
+      ${pkgs.coreutils}/bin/rm -f "$MISSFILE" "$REQUEST"
       exit 0
     fi
 
     # If the public site is still up, childsol is serving. Do not promote.
     if ${pkgs.curl}/bin/curl -fsS --max-time 3 "$PUBLIC_URL" 2>/dev/null \
          | ${pkgs.gnugrep}/bin/grep -q '"versions"'; then
-      echo "website-standby-watchdog: public site is up; not promoting" >&2
-      ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
+      ${pkgs.coreutils}/bin/rm -f "$MISSFILE" "$REQUEST"
       exit 0
     fi
 
+    # Promote at once from a confirmed fence snapshot if one exists.
+    if [ -n "$(${pkgs.coreutils}/bin/ls -1 "$FENCED" 2>/dev/null || true)" ]; then
+      ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
+      echo "website-standby-watchdog: confirmed fence snapshot found; promoting" >&2
+      ${pkgs.systemd}/bin/systemctl --no-block start website-standby-promote.service
+      exit 0
+    fi
+
+    # No fence snapshot: promote after the public site has been down for 60 seconds.
     misses=0
     if [ -f "$MISSFILE" ]; then
       misses=$(${pkgs.coreutils}/bin/cat "$MISSFILE" 2>/dev/null || echo 0)
@@ -381,11 +528,20 @@ let
     esac
     misses=$((misses + 1))
     echo "$misses" > "$MISSFILE"
-    if [ "$misses" -lt 12 ]; then
-      echo "website-standby-watchdog: childsol unreachable and public site down ($misses/12)" >&2
+    if [ "$misses" -lt 6 ]; then
+      echo "website-standby-watchdog: public Matrix endpoint is down ($misses/6); not promoting yet" >&2
       exit 0
     fi
-    ${pkgs.coreutils}/bin/rm -f "$MISSFILE"
+
+    exec 9>/run/website-standby-role.lock
+    if ! ${pkgs.util-linux}/bin/flock -w 15 9; then
+      exit 0
+    fi
+    if [ -e "$FLAG" ]; then
+      exit 0
+    fi
+    : > "$REQUEST"
+    echo "website-standby-watchdog: public Matrix endpoint down for 60 seconds; promoting" >&2
     ${pkgs.systemd}/bin/systemctl --no-block start website-standby-promote.service
   '';
 in
@@ -406,12 +562,13 @@ in
     publicKey = childsolHostKey;
   };
 
-  environment.systemPackages = [ receiveScript finalizeScript ];
+  environment.systemPackages = [ receiveScript finalizeScript promoteScript resumeCheckScript ];
 
   systemd.tmpfiles.rules = [
     "d ${base} 0700 root root -"
     "d ${snapshots} 0700 root root -"
     "d ${ready} 0700 root root -"
+    "d ${fenced} 0700 root root -"
   ];
 
   systemd.services = (lib.genAttrs matrixServices (name: {
@@ -446,7 +603,7 @@ in
       path = [ pkgs.coreutils pkgs.util-linux pkgs.btrfs-progs pkgs.systemd ];
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = promoteScript;
+        ExecStart = "${promoteScript}/bin/website-standby-promote";
         TimeoutStartSec = "300";
       };
     };
