@@ -5,6 +5,12 @@ let
   bridgeConfigPath = "/var/lib/mautrix-discord/bridge-config.yaml";
   discordEnvPath = config.sops.templates."discord-env".path;
 
+  # Also check this room for missed Discord messages when a message is sent or
+  # received, so the bridge does not need a restart to recover a gap.
+  mautrixDiscord = unstablePkgs.mautrix-discord.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./mautrix-discord-backfill-on-message.patch ];
+  });
+
 in
 {
   sops.secrets = {
@@ -44,6 +50,9 @@ in
         media_h_f_v: true
         disable_discord_reply_mention: false
         private_chat_portal_meta: true
+        # Allow replies in bridged DMs even when the Discord user is not on the
+        # friend list. Discord may still refuse if the user blocks DMs.
+        forbid_dming_strangers: false
         double_puppet_server_map:
           "moonburst.net": "http://127.0.0.1:6167"
         # Continuwuity has no shared-secret password login, so use the separate
@@ -116,7 +125,7 @@ in
   # this is the only place its settings live.
   services.mautrix-discord = {
     enable = true;
-    package = unstablePkgs.mautrix-discord;
+    package = mautrixDiscord;
     registerToSynapse = false;
     environmentFile = discordEnvPath;
     # Only here to satisfy the module's homeserver assertion: the bridge runs
@@ -130,7 +139,7 @@ in
   systemd.services.mautrix-discord = {
     after = [ "postgresql.service" ];
     serviceConfig = {
-      ExecStart = lib.mkForce "${unstablePkgs.mautrix-discord}/bin/mautrix-discord --config=${bridgeConfigPath}";
+      ExecStart = lib.mkForce "${mautrixDiscord}/bin/mautrix-discord --config=${bridgeConfigPath}";
       SupplementaryGroups = [ "continuwuity" "postgres" ];
     };
   };

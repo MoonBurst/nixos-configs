@@ -1,0 +1,71 @@
+diff --git a/backfill.go b/backfill.go
+index c4966bd..8c36d10 100644
+--- a/backfill.go
++++ b/backfill.go
+@@ -52,6 +52,14 @@ func (portal *Portal) forwardBackfillInitial(source *User, thread *Thread) {
+ }
+ 
+ func (portal *Portal) ForwardBackfillMissed(source *User, serverLastMessageID string, thread *Thread) {
++	portal.forwardBackfillLock.Lock()
++	defer portal.forwardBackfillLock.Unlock()
++	portal.forwardBackfillMissedLocked(source, serverLastMessageID, thread)
++}
++
++// forwardBackfillMissedLocked runs missed-message backfill when the caller
++// already holds forwardBackfillLock.
++func (portal *Portal) forwardBackfillMissedLocked(source *User, serverLastMessageID string, thread *Thread) {
+ 	if portal.MXID == "" {
+ 		return
+ 	}
+@@ -75,9 +83,6 @@ func (portal *Portal) ForwardBackfillMissed(source *User, serverLastMessageID st
+ 	}
+ 	log := with.Logger()
+ 
+-	portal.forwardBackfillLock.Lock()
+-	defer portal.forwardBackfillLock.Unlock()
+-
+ 	var lastMessage *database.Message
+ 	if thread != nil {
+ 		lastMessage = portal.bridge.DB.Message.GetLastInThread(portal.Key, thread.ID)
+diff --git a/portal.go b/portal.go
+index db26a0e..572e99a 100644
+--- a/portal.go
++++ b/portal.go
+@@ -583,6 +583,11 @@ func (portal *Portal) handleDiscordMessages(msg portalDiscordMessage) {
+ 
+ 	switch convertedMsg := msg.msg.(type) {
+ 	case *discordgo.MessageCreate:
++		// Before bridging a new message, fill any gap since the last
++		// bridged message in this room. This only checks this portal, and
++		// the duplicate check in handleDiscordMessageCreate skips messages
++		// that the backfill already inserted.
++		portal.forwardBackfillMissedLocked(msg.user, convertedMsg.Message.ID, msg.thread)
+ 		portal.handleDiscordMessageCreate(msg.user, convertedMsg.Message, msg.thread)
+ 	case *discordgo.MessageUpdate:
+ 		portal.handleDiscordMessageUpdate(msg.user, convertedMsg.Message)
+@@ -1618,6 +1623,25 @@ func (portal *Portal) handleMatrixMessage(sender *User, evt *event.Event) {
+ 		channelID = threadID
+ 	}
+ 
++	// A Matrix message in this room is a chance to catch missed Discord
++	// messages before sending it. Only this portal is checked.
++	if !isWebhookSend {
++		meta, err := sess.Channel(channelID)
++		if err != nil {
++			portal.log.Warn().Err(err).
++				Str("channel_id", channelID).
++				Msg("Failed to fetch channel metadata to check for missed messages")
++		} else {
++			var thread *Thread
++			if threadID != "" {
++				thread = portal.bridge.GetThreadByID(threadID, nil)
++			}
++			if threadID == "" || thread != nil {
++				portal.forwardBackfillMissedLocked(sender, meta.LastMessageID, thread)
++			}
++		}
++	}
++
+ 	var sendReq discordgo.MessageSend
+ 
+ 	var description string
