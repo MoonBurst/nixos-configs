@@ -362,7 +362,7 @@ let
     snapshot_preserve_min   latest
     snapshot_preserve       no
     target_preserve_min     latest
-    target_preserve         24h 7d 4w 6m 1y
+    target_preserve         no
     ssh_identity            /etc/ssh/ssh_host_ed25519_key
     ssh_user                root
     ssh_compression         no
@@ -534,12 +534,12 @@ in
   };
 
   systemd.timers.website-replication = {
-    description = "Replicate Matrix data every 15 seconds";
+    description = "Replicate Matrix data every 5 minutes";
     wantedBy = [ "timers.target" ];
     timerConfig = {
       Unit = "website-replication.service";
       OnBootSec = "30s";
-      OnUnitActiveSec = "15s";
+      OnUnitActiveSec = "5min";
       AccuracySec = "5s";
     };
   };
