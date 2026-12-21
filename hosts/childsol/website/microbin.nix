@@ -1601,6 +1601,9 @@ in
       "d ${storageDir} 0755 root root -"
       "d ${tmpDir} 0755 root root -"
     ]) ++ (lib.optionals (!isChildsol) [
+      # rpc.mountd exits at first boot if its export table is missing.
+      "d /var/lib/nfs 0755 root root -"
+      "f /var/lib/nfs/etab 0644 root root -"
       "d ${storageDir} 0750 microbin-uploader microbin-uploader -"
       "Z ${storageDir} - microbin-uploader microbin-uploader -"
       "d ${tmpDir} 0750 microbin-uploader microbin-uploader -"
