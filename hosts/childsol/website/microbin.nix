@@ -1449,6 +1449,20 @@ if __name__ == "__main__":
         mainActionBtn.disabled = true;
         mainActionBtn.textContent = "Packaging archive...";
 
+        // A browser ZIP needs the whole file in memory. For one large file,
+        // skip it and send the raw file; the server zips it with 7z.
+        var STREAM_DIRECT_LIMIT = 256 * 1024 * 1024;
+        if (activeFiles.length === 1 && totalBytes > STREAM_DIRECT_LIMIT) {
+          if (pwd) {
+            alert("Encryption is not available for files over 256 MB. Remove the password and try again.");
+            mainActionBtn.disabled = false;
+            mainActionBtn.textContent = "🚀 Send / Upload";
+            return;
+          }
+          await uploadFileChunked(activeFiles[0], displayName, displayName, displaySize, [activeFiles[0].name], false, null, null);
+          return;
+        }
+
         var zip = new JSZip();
         activeFiles.forEach(function(f) { zip.file(f.name, f); });
         var manifest = activeFiles.map(function(f) { return f.name; });
@@ -1651,11 +1665,11 @@ in
       listen = [ { addr = "0.0.0.0"; port = 80; } { addr = "[::]"; port = 80; } ];
       extraConfig = ''
         client_max_body_size 10240M;
-        proxy_read_timeout 1800s;
-        proxy_send_timeout 1800s;
+        proxy_read_timeout 7200s;
+        proxy_send_timeout 7200s;
                   proxy_hide_header Content-Security-Policy;
           sub_filter_once on;
-        sub_filter '</head>' '<link rel="stylesheet" href="/custom-microbin.css?v=20261027_universal_shadow"><script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script><script src="/custom-microbin.js?v=20261027_universal_shadow"></script></head>';
+        sub_filter '</head>' '<link rel="stylesheet" href="/custom-microbin.css?v=20261027_universal_shadow"><script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script><script src="/custom-microbin.js?v=20261221_stream_upload"></script></head>';
       '';
 
       locations."= /list" = {
