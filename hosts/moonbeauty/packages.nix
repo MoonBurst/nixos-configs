@@ -42,7 +42,7 @@ let
     chmod -R u+w $out/share $out/bin
     cp ${customSableJs} $out/share/sable/dist/custom-sable.js
     for f in $out/share/sable/dist/*.html; do
-      ${pkgs.gnused}/bin/sed -i 's#</head>#<script src="/custom-sable.js?v=20261221"></script></head>#' "$f"
+      ${pkgs.gnused}/bin/sed -i 's#</head>#<script src="/custom-sable.js?v=20261221b"></script></head>#' "$f"
     done
     ${pkgs.gnused}/bin/sed -i "s#${sableDesktopBase}#$out#g" $out/bin/sable
     if [ -d $out/share/applications ]; then
