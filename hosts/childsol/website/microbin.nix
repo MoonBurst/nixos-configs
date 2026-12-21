@@ -5,12 +5,14 @@ let
   # GLOBAL DECLARATIVE THEME & SETTINGS VARIABLES
   # =====================================================================
   shareDomain       = "share.moonburst.net";
-  # childsol uses its own root disk. moonbeauty keeps the original 3TBHDD
-  # location so the same module can serve as a failover there.
-  storageDir        = if config.networking.hostName == "childsol"
+  # The real storage lives on moonbeauty's 3TB disk. moonbeauty exports these
+  # two directories over NFS on Tailscale, and childsol mounts them, so both
+  # hosts save uploads to moonbeauty's disk.
+  isChildsol        = config.networking.hostName == "childsol";
+  storageDir        = if isChildsol
                       then "/var/lib/microbin-storage"
                       else "/mnt/3TBHDD/microbin-storage";
-  tmpDir            = if config.networking.hostName == "childsol"
+  tmpDir            = if isChildsol
                       then "/var/lib/microbin-tmp"
                       else "/mnt/3TBHDD/microbin-tmp";
   shareApprover     = "http://moonbeauty:8088";
@@ -1558,14 +1560,52 @@ in
     group = "microbin-uploader";
   };
 
-  # d + Z: create the directory 0750, then hand every existing entry (written
-  # while this ran as root) to the service without rewriting file modes.
-  systemd.tmpfiles.rules = [
-    "d ${storageDir} 0750 microbin-uploader microbin-uploader -"
-    "Z ${storageDir} - microbin-uploader microbin-uploader -"
-    "d ${tmpDir} 0750 microbin-uploader microbin-uploader -"
-    "Z ${tmpDir} - microbin-uploader microbin-uploader -"
-  ];
+  # NFSv3 needs rpcbind/statd on both ends. The common firewall trusts
+  # tailscale0, so only Tailscale peers can reach the NFS server.
+  services.rpcbind.enable = true;
+
+  services.nfs.server = lib.mkIf (!isChildsol) {
+    enable = true;
+    exports = ''
+      /mnt/3TBHDD/microbin-storage *(rw,sync,no_subtree_check,all_squash,anonuid=${toString config.users.users.microbin-uploader.uid},anongid=${toString config.users.groups.microbin-uploader.gid})
+      /mnt/3TBHDD/microbin-tmp *(rw,sync,no_subtree_check,all_squash,anonuid=${toString config.users.users.microbin-uploader.uid},anongid=${toString config.users.groups.microbin-uploader.gid})
+    '';
+  };
+
+  # childsol mounts moonbeauty's directories. The mount starts on first use,
+  # so microbin still starts when moonbeauty is offline.
+  fileSystems = lib.mkIf isChildsol {
+    "${storageDir}" = {
+      device = "moonbeauty:/mnt/3TBHDD/microbin-storage";
+      fsType = "nfs";
+      options = [
+        "rw" "nfsvers=3" "noatime" "soft" "timeo=60" "retrans=2"
+        "nofail" "_netdev" "x-systemd.automount" "x-systemd.device-timeout=5s"
+      ];
+    };
+    "${tmpDir}" = {
+      device = "moonbeauty:/mnt/3TBHDD/microbin-tmp";
+      fsType = "nfs";
+      options = [
+        "rw" "nfsvers=3" "noatime" "soft" "timeo=60" "retrans=2"
+        "nofail" "_netdev" "x-systemd.automount" "x-systemd.device-timeout=5s"
+      ];
+    };
+  };
+
+  # On moonbeauty: create the directory 0750, then hand every existing entry
+  # (written while this ran as root) to the service without rewriting modes.
+  # On childsol: only make empty mount points for the NFS shares.
+  systemd.tmpfiles.rules =
+    (lib.optionals isChildsol [
+      "d ${storageDir} 0755 root root -"
+      "d ${tmpDir} 0755 root root -"
+    ]) ++ (lib.optionals (!isChildsol) [
+      "d ${storageDir} 0750 microbin-uploader microbin-uploader -"
+      "Z ${storageDir} - microbin-uploader microbin-uploader -"
+      "d ${tmpDir} 0750 microbin-uploader microbin-uploader -"
+      "Z ${tmpDir} - microbin-uploader microbin-uploader -"
+    ]);
 
   systemd.services.microbin-chunk-uploader = {
     description = "Microbin Zero-Knowledge Storage Daemon";
