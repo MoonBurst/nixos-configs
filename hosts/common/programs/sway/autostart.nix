@@ -18,7 +18,7 @@ in
 
     # **Background Services**
     # Global default is set to the 7900 to ensure unconfigured games/Sway tools run with full performance power
-    { command = "eval $(${pkgs.gnome-keyring}/bin/gnome-keyring-daemon --start --components=secrets) && export MESA_VK_DEVICE_SELECT=\"1002:744c!\" DRI_PRIME=\"pci-0000_28_00_0\" && dbus-update-activation-environment --systemd --all MESA_VK_DEVICE_SELECT DRI_PRIME && systemctl --user start quickshell"; }
+    { command = "eval $(${pkgs.gnome-keyring}/bin/gnome-keyring-daemon --start --components=secrets) && export MESA_VK_DEVICE_SELECT=\"1002:744c!\" DRI_PRIME=\"pci-0000_28_00_0\" && dbus-update-activation-environment --systemd --all MESA_VK_DEVICE_SELECT DRI_PRIME"; }
     { command = "${pkgs.corectrl}/bin/corectrl"; }
 
     # **Clipboard Monitoring Loop**

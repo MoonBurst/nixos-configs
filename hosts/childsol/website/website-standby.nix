@@ -452,20 +452,9 @@ let
     BUSY=/run/website-standby-failback-busy
     PUBLIC_URL="https://moonburst.net/_matrix/client/versions"
     INTERNET_URL="https://www.cloudflare.com/cdn-cgi/trace"
-    reachable=0
-    if ${pkgs.iputils}/bin/ping -c1 -W2 ${childsolHost} >/dev/null 2>&1; then
-      reachable=1
-    elif ${pkgs.coreutils}/bin/timeout 2 ${pkgs.bash}/bin/bash -c 'exec 3<>/dev/tcp/${childsolHost}/22' >/dev/null 2>&1; then
-      reachable=1
-    fi
-
     if [ -e "$FLAG" ]; then
       ${pkgs.coreutils}/bin/rm -f "$MISSFILE" "$REQUEST"
       if [ -e "$BUSY" ] || ${pkgs.systemd}/bin/systemctl is-active --quiet website-standby-failback.service; then
-        exit 0
-      fi
-      if [ "$reachable" -eq 0 ]; then
-        ${pkgs.coreutils}/bin/rm -f "$HEALTHFILE"
         exit 0
       fi
       if ! ${pkgs.openssh}/bin/ssh ${sshOpts} root@${childsolHost} true >/dev/null 2>&1; then
@@ -626,7 +615,7 @@ in
       description = "Watch childsol and promote moonbeauty after a missed heartbeat";
       wants = [ "tailscaled-set.service" ];
       after = [ "tailscaled-set.service" ];
-      path = [ pkgs.coreutils pkgs.iputils pkgs.openssh pkgs.curl pkgs.gnugrep pkgs.bash pkgs.systemd ];
+      path = [ pkgs.coreutils pkgs.openssh pkgs.curl pkgs.gnugrep pkgs.systemd ];
       serviceConfig = {
         Type = "oneshot";
         ExecStart = watchdogScript;

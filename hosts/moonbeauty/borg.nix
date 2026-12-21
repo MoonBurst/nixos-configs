@@ -35,23 +35,14 @@ let
     "**/soh-windows 2.zip"
   ];
 
-  # For 'find -path', '*' DOES cross '/', so '**/' → '*/' is the correct
-  # translation. This keeps the progress-monitor count in sync with what borg
-  # actually ingests.
-  toFindArg = pattern:
-    let
-      cleaned = lib.replaceStrings [ "**/" ] [ "*/" ] pattern;
-    in
-    "-path '${cleaned}'";
-
-  pruneExpr = lib.concatMapStringsSep " -o " toFindArg baseExcludes;
-
   monitorScript = pkgs.writeShellScript "borg-monitor" ''
     TOTAL_FILES=0
 
+    # The total comes from the last run's final file count, saved in this file.
+    # This avoids a second full walk of the home directory just to count files.
     ${pkgs.systemd}/bin/journalctl -u borgbackup-job-MoonBeauty-Local.service -f -n 0 -o cat | while read -r line; do
       if [ "$TOTAL_FILES" -eq 0 ]; then
-        TOTAL_FILES=$(${pkgs.coreutils}/bin/cat /dev/shm/borg-backup-total.txt 2>/dev/null || echo 0)
+        TOTAL_FILES=$(${pkgs.coreutils}/bin/cat /var/lib/borg-backup-total.txt 2>/dev/null || echo 0)
       fi
 
       if [[ "$line" =~ ([0-9.]+[[:space:]]+[kKmMgGtT]?B[[:space:]]+O)[[:space:]]+([0-9.]+[[:space:]]+[kKmMgGtT]?B[[:space:]]+C)[[:space:]]+([0-9.]+[[:space:]]+[kKmMgGtT]?B[[:space:]]+D)[[:space:]]+([0-9]+) ]]; then
@@ -62,11 +53,15 @@ let
         if [ "$TOTAL_FILES" -gt 0 ]; then
           PERCENT=$(( CURRENT_FILES * 100 / TOTAL_FILES ))
           [ "$PERCENT" -gt 100 ] && PERCENT=100
+          TEXT="Local Backup: $PERCENT% ($DEDUPL_SIZE written)"
         else
           PERCENT=0
+          TEXT="Local Backup: $CURRENT_FILES files ($DEDUPL_SIZE written)"
         fi
 
-        echo "{\"status\": \"running\", \"percent\": $PERCENT, \"processed_files\": $CURRENT_FILES, \"total_files\": $TOTAL_FILES, \"original_size\": \"$ORIG_SIZE\", \"uploaded_size\": \"$DEDUPL_SIZE\", \"text\": \"Local Backup: $PERCENT% ($DEDUPL_SIZE written)\"}" > /dev/shm/borg-offsite-status.json
+        echo "$CURRENT_FILES" > /var/lib/borg-backup-total.txt
+
+        echo "{\"status\": \"running\", \"percent\": $PERCENT, \"processed_files\": $CURRENT_FILES, \"total_files\": $TOTAL_FILES, \"original_size\": \"$ORIG_SIZE\", \"uploaded_size\": \"$DEDUPL_SIZE\", \"text\": \"$TEXT\"}" > /dev/shm/borg-offsite-status.json
       fi
     done
   '';
@@ -106,12 +101,9 @@ in
 
       preHook = ''
         echo '{"status": "indexing", "percent": 0, "text": "Indexing files..."}' > /dev/shm/borg-offsite-status.json
-        TOTAL_FILES=$(${pkgs.findutils}/bin/find /home/moonburst \( ${pruneExpr} \) -prune -o -type f -print | ${pkgs.coreutils}/bin/wc -l)
-        echo "$TOTAL_FILES" > /dev/shm/borg-backup-total.txt
       '';
 
       postHook = ''
-        rm -f /dev/shm/borg-backup-total.txt
 
         # Compact unused segments immediately after pruning.
         # NOTE: do not add --stats here — borg compact does not accept it
@@ -157,9 +149,9 @@ in
             notify-send -a "Borg Backup" "$1" "$2" -i "$3" 2>/dev/null || true
         }
 
-        RAW_URL=$(cat ${config.sops.secrets.nextcloud_url.path} | tr -d '[:space:]')
-        USER=$(cat ${config.sops.secrets.nextcloud_user.path} | tr -d '[:space:]')
-        PASS=$(cat ${config.sops.secrets.nextcloud_pass.path} | tr -d '[:space:]')
+        RAW_URL=$(tr -d '[:space:]' < ${config.sops.secrets.nextcloud_url.path})
+        USER=$(tr -d '[:space:]' < ${config.sops.secrets.nextcloud_user.path})
+        PASS=$(tr -d '[:space:]' < ${config.sops.secrets.nextcloud_pass.path})
 
         OBSCURED_PASS=$(rclone obscure "$PASS")
         BASE_URL=$(echo "$RAW_URL" | sed 's|/*$||')
@@ -201,22 +193,17 @@ EOF
         while kill -0 $RCLONE_PID 2>/dev/null; do
           STATS=$(rclone rc core/stats --url http://localhost:5572 2>/dev/null)
           if [ -n "$STATS" ]; then
-            BYTES=$(echo "$STATS" | jq -r '.bytes // 0')
-            TOTAL=$(echo "$STATS" | jq -r '.totalBytes // 0')
-            RAW_SPEED=$(echo "$STATS" | jq -r '.speed // 0')
-            ETA=$(echo "$STATS" | jq -r '.eta // 0')
+            # One jq call returns all values, already scaled and rounded.
+            IFS=$'\t' read -r SPEED_MB BYTES_MB TOTAL_MB PERCENT ETA < <(printf '%s' "$STATS" | jq -r '
+              (.bytes // 0) as $b | (.totalBytes // 0) as $t |
+              (.speed // 0) as $s | (.eta // 0) as $e |
+              [ (($s / 1048576 * 100 | round) / 100),
+                ($b / 1048576 | round),
+                ($t / 1048576 | round),
+                (if $t > 0 then ($b * 100 / $t | round) else 0 end),
+                ($e | round) ] | @tsv')
 
-            SPEED_MB=$(awk "BEGIN {printf \"%.2f\", $RAW_SPEED / 1048576}")
-            BYTES_MB=$(awk "BEGIN {printf \"%.0f\", $BYTES / 1048576}")
-            TOTAL_MB=$(awk "BEGIN {printf \"%.0f\", $TOTAL / 1048576}")
-
-            if [ "$TOTAL" -gt 0 ] 2>/dev/null; then
-              PERCENT=$(awk "BEGIN {printf \"%.0f\", ($BYTES * 100) / $TOTAL}")
-            else
-              PERCENT=0
-            fi
-
-            if [ "$ETA" -gt 0 ] 2>/dev/null; then
+            if [ "''${ETA:-0}" -gt 0 ]; then
               if [ "$ETA" -ge 3600 ]; then
                 ETA_DISPLAY="$(( ETA / 3600 ))h $(( (ETA % 3600) / 60 ))m"
               elif [ "$ETA" -ge 60 ]; then

@@ -1,0 +1,543 @@
+diff --git a/include/sway/commands.h b/include/sway/commands.h
+index 389c382..b4c29bd 100644
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -144,6 +144,7 @@ sway_cmd cmd_force_focus_wrapping;
+ sway_cmd cmd_fullscreen;
+ sway_cmd cmd_gaps;
+ sway_cmd cmd_hide_edge_borders;
++sway_cmd cmd_hide_from_capture;
+ sway_cmd cmd_include;
+ sway_cmd cmd_inhibit_idle;
+ sway_cmd cmd_input;
+diff --git a/include/sway/desktop/capture.h b/include/sway/desktop/capture.h
+new file mode 100644
+index 0000000..7aab06f
+--- /dev/null
++++ b/include/sway/desktop/capture.h
+@@ -0,0 +1,21 @@
++#ifndef _SWAY_DESKTOP_CAPTURE_H
++#define _SWAY_DESKTOP_CAPTURE_H
++
++#include <stdbool.h>
++#include <wlr/types/wlr_output.h>
++
++struct sway_output;
++
++bool capture_output_create(struct sway_output *output);
++void capture_output_destroy(struct sway_output *output);
++void capture_output_reset_renderer(struct sway_output *output);
++
++/**
++ * Render a frame of the root scene for capture clients. The returned state holds
++ * a locked buffer that omits views marked as hidden from capture. On success the
++ * caller must finish the state with wlr_output_state_finish().
++ */
++bool output_render_for_capture(struct sway_output *output,
++		struct wlr_output_state *state);
++
++#endif
+diff --git a/include/sway/output.h b/include/sway/output.h
+index ae2e50d..3e5dca5 100644
+--- a/include/sway/output.h
++++ b/include/sway/output.h
+@@ -12,6 +12,7 @@
+ 
+ struct sway_server;
+ struct sway_container;
++struct sway_capture_output;
+ 
+ struct sway_output_state {
+ 	list_t *workspaces;
+@@ -40,6 +41,7 @@ struct sway_output {
+ 
+ 	struct wlr_output *wlr_output;
+ 	struct wlr_scene_output *scene_output;
++	struct sway_capture_output *capture_output;
+ 	struct sway_server *server;
+ 	struct wl_list link;
+ 
+diff --git a/include/sway/tree/view.h b/include/sway/tree/view.h
+index 26148a9..63065f5 100644
+--- a/include/sway/tree/view.h
++++ b/include/sway/tree/view.h
+@@ -107,6 +107,8 @@ struct sway_view {
+ 
+ 	bool destroying;
+ 
++	bool hidden_from_capture;
++
+ 	list_t *executed_criteria; // struct criteria *
+ 
+ 	union {
+@@ -296,6 +298,8 @@ void view_close(struct sway_view *view);
+ 
+ void view_close_popups(struct sway_view *view);
+ 
++void view_set_hidden_from_capture(struct sway_view *view, bool hidden);
++
+ // view implementation
+ 
+ bool view_init(struct sway_view *view, enum sway_view_type type,
+diff --git a/sway/commands.c b/sway/commands.c
+index c2c12ee..56fe1c8 100644
+--- a/sway/commands.c
++++ b/sway/commands.c
+@@ -73,6 +73,7 @@ static const struct cmd_handler handlers[] = {
+ 	{ "fullscreen", cmd_fullscreen },
+ 	{ "gaps", cmd_gaps },
+ 	{ "hide_edge_borders", cmd_hide_edge_borders },
++	{ "hide_from_capture", cmd_hide_from_capture },
+ 	{ "input", cmd_input },
+ 	{ "mode", cmd_mode },
+ 	{ "mouse_warping", cmd_mouse_warping },
+diff --git a/sway/commands/hide_from_capture.c b/sway/commands/hide_from_capture.c
+new file mode 100644
+index 0000000..8aa544e
+--- /dev/null
++++ b/sway/commands/hide_from_capture.c
+@@ -0,0 +1,40 @@
++#include <string.h>
++#include <strings.h>
++#include "sway/commands.h"
++#include "sway/config.h"
++#include "sway/tree/container.h"
++#include "sway/tree/view.h"
++
++struct cmd_results *cmd_hide_from_capture(int argc, char **argv) {
++	struct cmd_results *error = NULL;
++	if ((error = checkarg(argc, "hide_from_capture", EXPECTED_EQUAL_TO, 1))) {
++		return error;
++	}
++
++	struct sway_container *con = config->handler_context.container;
++	if (!con || !con->view) {
++		return cmd_results_new(CMD_INVALID,
++				"Only views can be hidden from capture");
++	}
++
++	bool hidden;
++	if (strcasecmp(argv[0], "on") == 0 ||
++			strcasecmp(argv[0], "yes") == 0 ||
++			strcasecmp(argv[0], "true") == 0 ||
++			strcasecmp(argv[0], "enable") == 0) {
++		hidden = true;
++	} else if (strcasecmp(argv[0], "off") == 0 ||
++			strcasecmp(argv[0], "no") == 0 ||
++			strcasecmp(argv[0], "false") == 0 ||
++			strcasecmp(argv[0], "disable") == 0) {
++		hidden = false;
++	} else if (strcasecmp(argv[0], "toggle") == 0) {
++		hidden = !con->view->hidden_from_capture;
++	} else {
++		return cmd_results_new(CMD_INVALID,
++				"Expected `hide_from_capture on|off|toggle`");
++	}
++
++	view_set_hidden_from_capture(con->view, hidden);
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
+diff --git a/sway/desktop/capture.c b/sway/desktop/capture.c
+new file mode 100644
+index 0000000..d825427
+--- /dev/null
++++ b/sway/desktop/capture.c
+@@ -0,0 +1,205 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <wayland-server-core.h>
++#include <wlr/backend/interface.h>
++#include <wlr/interfaces/wlr_output.h>
++#include <wlr/render/swapchain.h>
++#include <wlr/render/wlr_renderer.h>
++#include <wlr/types/wlr_output.h>
++#include <wlr/types/wlr_scene.h>
++#include "log.h"
++#include "sway/desktop/capture.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "sway/tree/root.h"
++
++struct sway_capture_output {
++	struct sway_output *sway_output;
++	struct wlr_backend backend;
++	struct wlr_output output;
++	struct wlr_scene_output *scene_output;
++};
++
++static size_t capture_output_num = 0;
++
++static const struct wlr_backend_impl capture_backend_impl = {0};
++
++static bool capture_output_test(struct wlr_output *output,
++		const struct wlr_output_state *state) {
++	uint32_t supported =
++		WLR_OUTPUT_STATE_BACKEND_OPTIONAL |
++		WLR_OUTPUT_STATE_BUFFER |
++		WLR_OUTPUT_STATE_ENABLED |
++		WLR_OUTPUT_STATE_MODE;
++	if ((state->committed & ~supported) != 0) {
++		return false;
++	}
++
++	if (state->committed & WLR_OUTPUT_STATE_BUFFER) {
++		int pending_width = output->width;
++		int pending_height = output->height;
++		if (state->committed & WLR_OUTPUT_STATE_MODE) {
++			if (state->mode_type == WLR_OUTPUT_STATE_MODE_FIXED) {
++				pending_width = state->mode->width;
++				pending_height = state->mode->height;
++			} else {
++				pending_width = state->custom_mode.width;
++				pending_height = state->custom_mode.height;
++			}
++		}
++		if (state->buffer->width != pending_width ||
++				state->buffer->height != pending_height) {
++			return false;
++		}
++	}
++
++	return true;
++}
++
++static bool capture_output_commit(struct wlr_output *output,
++		const struct wlr_output_state *state) {
++	return true;
++}
++
++static const struct wlr_output_impl capture_output_impl = {
++	.test = capture_output_test,
++	.commit = capture_output_commit,
++};
++
++static bool capture_output_sync_config(struct sway_capture_output *cap) {
++	struct sway_output *output = cap->sway_output;
++	struct wlr_output *real = output->wlr_output;
++	struct wlr_output *cap_output = &cap->output;
++
++	bool need_state = !cap_output->enabled ||
++		cap_output->width != real->width ||
++		cap_output->height != real->height ||
++		cap_output->refresh != real->refresh ||
++		cap_output->scale != real->scale ||
++		cap_output->transform != real->transform ||
++		cap_output->render_format != real->render_format;
++
++	if (need_state) {
++		struct wlr_output_state state;
++		wlr_output_state_init(&state);
++		wlr_output_state_set_enabled(&state, true);
++		wlr_output_state_set_custom_mode(&state, real->width, real->height,
++			real->refresh);
++		wlr_output_state_set_scale(&state, real->scale);
++		wlr_output_state_set_transform(&state, real->transform);
++		wlr_output_state_set_render_format(&state, real->render_format);
++		bool ok = wlr_output_commit_state(cap_output, &state);
++		wlr_output_state_finish(&state);
++		if (!ok) {
++			sway_log(SWAY_ERROR,
++				"Failed to configure capture output for %s", real->name);
++			return false;
++		}
++	}
++
++	if (cap->scene_output->x != output->scene_output->x ||
++			cap->scene_output->y != output->scene_output->y) {
++		wlr_scene_output_set_position(cap->scene_output,
++			output->scene_output->x, output->scene_output->y);
++	}
++
++	return true;
++}
++
++bool capture_output_create(struct sway_output *output) {
++	struct sway_server *server = output->server;
++	struct sway_capture_output *cap = calloc(1, sizeof(*cap));
++	if (cap == NULL) {
++		return false;
++	}
++	cap->sway_output = output;
++
++	wlr_backend_init(&cap->backend, &capture_backend_impl);
++	cap->backend.buffer_caps = WLR_BUFFER_CAP_DMABUF | WLR_BUFFER_CAP_SHM;
++
++	wlr_output_init(&cap->output, &cap->backend, &capture_output_impl,
++		server->wl_event_loop, NULL);
++
++	char name[64];
++	snprintf(name, sizeof(name), "CAPTURE-%zu", ++capture_output_num);
++	wlr_output_set_name(&cap->output, name);
++
++	if (!wlr_output_init_render(&cap->output,
++			server->allocator, server->renderer)) {
++		sway_log(SWAY_ERROR, "Failed to init renderer for capture output");
++		goto err;
++	}
++
++	cap->scene_output = wlr_scene_output_create(root->root_scene, &cap->output);
++	if (cap->scene_output == NULL) {
++		sway_log(SWAY_ERROR, "Failed to create capture scene output");
++		goto err;
++	}
++
++	// The capture output must not take part in output enter/leave events or
++	// become the primary output for scene buffers. Keep it out of the list.
++	wl_list_remove(&cap->scene_output->link);
++	wl_list_init(&cap->scene_output->link);
++
++	output->capture_output = cap;
++	if (!capture_output_sync_config(cap)) {
++		capture_output_destroy(output);
++		return false;
++	}
++	return true;
++
++err:
++	wlr_output_finish(&cap->output);
++	wlr_backend_finish(&cap->backend);
++	free(cap);
++	return false;
++}
++
++void capture_output_destroy(struct sway_output *output) {
++	struct sway_capture_output *cap = output->capture_output;
++	if (cap == NULL) {
++		return;
++	}
++	output->capture_output = NULL;
++
++	wlr_scene_output_destroy(cap->scene_output);
++	wlr_output_finish(&cap->output);
++	wlr_backend_finish(&cap->backend);
++	free(cap);
++}
++
++void capture_output_reset_renderer(struct sway_output *output) {
++	struct sway_capture_output *cap = output->capture_output;
++	if (cap == NULL) {
++		return;
++	}
++	wlr_output_init_render(&cap->output,
++		output->server->allocator, output->server->renderer);
++	wlr_swapchain_destroy(cap->output.swapchain);
++	cap->output.swapchain = NULL;
++}
++
++bool output_render_for_capture(struct sway_output *output,
++		struct wlr_output_state *state) {
++	struct sway_capture_output *cap = output->capture_output;
++	if (cap == NULL) {
++		return false;
++	}
++	if (!capture_output_sync_config(cap)) {
++		return false;
++	}
++
++	wlr_output_state_init(state);
++	struct wlr_scene_output_state_options options = {
++		.for_capture = true,
++		.cursor_output = output->wlr_output,
++		.color_transform = output->color_transform,
++	};
++	if (!wlr_scene_output_build_state(cap->scene_output, state, &options) ||
++			state->buffer == NULL) {
++		wlr_output_state_finish(state);
++		return false;
++	}
++
++	return true;
++}
+diff --git a/sway/desktop/output.c b/sway/desktop/output.c
+index 12dc9cc..0b4a96e 100644
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -21,6 +21,7 @@
+ #include "config.h"
+ #include "log.h"
+ #include "sway/config.h"
++#include "sway/desktop/capture.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/seat.h"
+@@ -293,6 +294,21 @@ static int output_repaint_timer_handler(void *data) {
+ 		return 0;
+ 	}
+ 
++	// Render the frame capture clients should see. It omits views marked as
++	// hidden from capture, while the normal output frame above still shows them.
++	struct wlr_output_state capture_state;
++	bool capture_frame = false;
++	if (output->wlr_output->attach_render_locks > 0 &&
++			output->capture_output != NULL) {
++		if (output_render_for_capture(output, &capture_state)) {
++			output->wlr_output->capture_buffer = capture_state.buffer;
++			capture_frame = true;
++		} else {
++			sway_log(SWAY_ERROR, "Failed to render capture frame for output %s",
++				output->wlr_output->name);
++		}
++	}
++
+ 	if (output_can_tear(output)) {
+ 		pending.tearing_page_flip = true;
+ 
+@@ -306,6 +322,10 @@ static int output_repaint_timer_handler(void *data) {
+ 	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
+ 		sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
+ 	}
++	if (capture_frame) {
++		output->wlr_output->capture_buffer = NULL;
++		wlr_output_state_finish(&capture_state);
++	}
+ 	wlr_output_state_finish(&pending);
+ 	return 0;
+ }
+@@ -436,8 +456,9 @@ static void begin_destroy(struct sway_output *output) {
+ 	wl_list_remove(&output->frame.link);
+ 	wl_list_remove(&output->request_state.link);
+ 
+-	// Remove the scene_output first to ensure that the scene does not emit
+-	// events for this output.
++	// Remove the capture scene output and the scene_output first to ensure that
++	// the scene does not emit events for them.
++	capture_output_destroy(output);
+ 	wlr_scene_output_destroy(output->scene_output);
+ 	output->scene_output = NULL;
+ 
+@@ -579,6 +600,11 @@ void handle_new_output(struct wl_listener *listener, void *data) {
+ 	output->server = server;
+ 	output->scene_output = scene_output;
+ 
++	if (!capture_output_create(output)) {
++		sway_log(SWAY_ERROR, "Failed to create capture output for %s",
++			wlr_output->name);
++	}
++
+ 	wl_signal_add(&root->output_layout->events.destroy, &output->layout_destroy);
+ 	output->layout_destroy.notify = handle_layout_destroy;
+ 	wl_signal_add(&wlr_output->events.destroy, &output->destroy);
+diff --git a/sway/desktop/xdg_shell.c b/sway/desktop/xdg_shell.c
+index 7217e13..5941481 100644
+--- a/sway/desktop/xdg_shell.c
++++ b/sway/desktop/xdg_shell.c
+@@ -115,6 +115,10 @@ static struct sway_xdg_popup *popup_create(struct wlr_xdg_popup *wlr_popup,
+ 		return NULL;
+ 	}
+ 
++	if (view->hidden_from_capture) {
++		wlr_scene_node_set_hidden_from_capture(&popup->scene_tree->node, true);
++	}
++
+ 	popup->image_capture_tree = wlr_scene_xdg_surface_create(image_capture_parent, xdg_surface);
+ 	if (popup->image_capture_tree == NULL) {
+ 		return NULL;
+diff --git a/sway/ipc-json.c b/sway/ipc-json.c
+index 3b69ad3..da275ef 100644
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -615,6 +615,9 @@ static void ipc_json_describe_view(struct sway_container *c, json_object *object
+ 	json_object_object_add(object, "inhibit_idle",
+ 		json_object_new_boolean(view_inhibit_idle(c->view)));
+ 
++	json_object_object_add(object, "hidden_from_capture",
++		json_object_new_boolean(c->view->hidden_from_capture));
++
+ 	const char *sandbox_engine = view_get_sandbox_engine(c->view);
+ 	json_object_object_add(object, "sandbox_engine",
+ 			sandbox_engine ? json_object_new_string(sandbox_engine) : NULL);
+diff --git a/sway/meson.build b/sway/meson.build
+index cb03a4d..459e4b3 100644
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -15,6 +15,7 @@ sway_sources = files(
+ 	'xdg_activation_v1.c',
+ 	'xdg_decoration.c',
+ 
++	'desktop/capture.c',
+ 	'desktop/idle_inhibit_v1.c',
+ 	'desktop/layer_shell.c',
+ 	'desktop/output.c',
+@@ -70,6 +71,7 @@ sway_sources = files(
+ 	'commands/gaps.c',
+ 	'commands/gesture.c',
+ 	'commands/hide_edge_borders.c',
++	'commands/hide_from_capture.c',
+ 	'commands/inhibit_idle.c',
+ 	'commands/kill.c',
+ 	'commands/mark.c',
+diff --git a/sway/server.c b/sway/server.c
+index 8fe79c0..84c9f21 100644
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -57,6 +57,7 @@
+ #include "list.h"
+ #include "log.h"
+ #include "sway/config.h"
++#include "sway/desktop/capture.h"
+ #include "sway/desktop/idle_inhibit_v1.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/output.h"
+@@ -209,6 +210,7 @@ static void do_renderer_recreate(void *data) {
+ 	wl_list_for_each(output, &root->all_outputs, link) {
+ 		wlr_output_init_render(output->wlr_output,
+ 			server->allocator, server->renderer);
++		capture_output_reset_renderer(output);
+ 	}
+ 
+ 	wlr_allocator_destroy(old_allocator);
+diff --git a/sway/sway.5.scd b/sway/sway.5.scd
+index 952d243..c7756a6 100644
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -795,6 +795,16 @@ The default colors are:
+ 	options are equivalent to setting _smart_borders_ smart|no_gaps and
+ 	_hide_edge_borders_ none.
+ 
++*hide_from_capture* on|off|toggle
++	Marks the window as hidden from screen capture clients, such as screen
++	recorders and screenshot tools. The window stays visible on the screen, but
++	it is omitted from captured frames. The space it occupies is rendered as
++	the background (or as whatever is behind it).
++
++	This command can be used with criteria, for example:
++	for_window [app_id="discord"] hide_from_capture on
++	or swaymsg '[app_id="discord"] hide_from_capture toggle'.
++
+ *input* <input_device> <input-subcommands...>
+ 	For details on input subcommands, see *sway-input*(5).
+ 
+diff --git a/sway/tree/view.c b/sway/tree/view.c
+index 83b4972..80bba85 100644
+--- a/sway/tree/view.c
++++ b/sway/tree/view.c
+@@ -556,6 +556,29 @@ void view_close_popups(struct sway_view *view) {
+ 	}
+ }
+ 
++void view_set_hidden_from_capture(struct sway_view *view, bool hidden) {
++	view->hidden_from_capture = hidden;
++
++	if (view->container) {
++		wlr_scene_node_set_hidden_from_capture(
++			&view->container->scene_tree->node, hidden);
++	}
++
++	// Also hide the separate scene used for capturing this view directly.
++	wlr_scene_node_set_hidden_from_capture(
++		&view->image_capture_scene->tree.node, hidden);
++
++	// XDG popups live in a shared layer, not in the view's scene tree.
++	struct wlr_scene_node *node;
++	wl_list_for_each(node, &root->layers.popup->children, link) {
++		struct sway_popup_desc *desc =
++			scene_descriptor_try_get(node, SWAY_SCENE_DESC_POPUP);
++		if (desc && desc->view == view) {
++			wlr_scene_node_set_hidden_from_capture(node, hidden);
++		}
++	}
++}
++
+ static bool view_has_executed_criteria(struct sway_view *view,
+ 		struct criteria *criteria) {
+ 	for (int i = 0; i < view->executed_criteria->length; ++i) {

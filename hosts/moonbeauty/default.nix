@@ -16,6 +16,7 @@
     ../childsol/website/website-standby.nix
     ./share-approver.nix
     ./corectrl.nix
+    ./sway-capture-patch.nix
   #  ./ai.nix
 #    ./vm.nix
   ];

@@ -26,11 +26,6 @@
 
     flake-parts.url = "github:hercules-ci/flake-parts";
 
-    cypkgs = {
-      url = "github:cybardev/nix-channel?ref=main";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
     sops-nix.url = "github:Mic92/sops-nix";
     moon-numix.url = "github:moonburst/moon-numix-icons";
     night-diamond-moon = {
@@ -50,7 +45,6 @@
 
     dusklight = {
       url = "git+https://github.com/TwilitRealm/dusklight?submodules=1";
-      flake = false;
     };
 
     llm-agents.url = "github:numtide/llm-agents.nix";

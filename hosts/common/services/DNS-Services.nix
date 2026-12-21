@@ -19,24 +19,31 @@ let
       fi
     }
 
-    echo "=== Starting DNS Latency Optimization ==="
-    
-    FASTEST_IP=""
-    MIN_LATENCY=1000.0
+    TMPDIR=$(mktemp -d)
+    trap 'rm -rf "$TMPDIR"' EXIT
 
+    # Ping all providers at the same time so a down server cannot stall the rest.
     for ip in "''${!DNS_SERVERS[@]}"; do
-      name="''${DNS_SERVERS[$ip]}"
-      latency=$(get_latency "$ip")
-      echo "Provider: $name ($ip) | Latency: $latency ms"
-      
-      # Floating point comparison in Bash via bc
-      if (( $(echo "$latency < $MIN_LATENCY" | bc -l) )); then
-        MIN_LATENCY=$latency
-        FASTEST_IP=$ip
-      fi
+      get_latency "$ip" > "$TMPDIR/$ip" &
+    done
+    wait
+
+    echo "=== Starting DNS Latency Optimization ==="
+
+    # Collect all results in one file, then read it once.
+    RESULTS="$TMPDIR/results"
+    for ip in "''${!DNS_SERVERS[@]}"; do
+      echo "$ip ''${DNS_SERVERS[$ip]} $(cat "$TMPDIR/$ip")" >> "$RESULTS"
     done
 
-    echo "Fastest DNS determined: ''${DNS_SERVERS[$FASTEST_IP]} ($FASTEST_IP) at $MIN_LATENCY ms"
+    while read -r ip name latency; do
+      echo "Provider: $name ($ip) | Latency: $latency ms"
+    done < "$RESULTS"
+
+    # One awk pass picks the lowest latency (the first row sets the start).
+    read -r FASTEST_IP FASTEST_NAME MIN_LATENCY < <(awk '{ if (NR == 1 || $3 + 0 < min) { min = $3 + 0; ip = $1; name = $2 } } END { print ip, name, min }' "$RESULTS")
+
+    echo "Fastest DNS determined: $FASTEST_NAME ($FASTEST_IP) at $MIN_LATENCY ms"
 
     # Find active default network interface
     INTERFACE=$(ip route show | grep default | awk '{print $5}' | head -n1)
@@ -66,7 +73,6 @@ in
 {
   environment.systemPackages = [
     dnsOptimizerScript
-    pkgs.bc
     pkgs.bind.dnsutils # Installs 'dig' for testing resolution speeds
   ];
 
@@ -77,9 +83,9 @@ in
     
     # This imports the required binary runtimes directly into the service environment
     path = [
+      pkgs.coreutils      # Provides 'mktemp' / 'cat' / 'rm'
       pkgs.iproute2       # Provides 'ip'
       pkgs.gawk           # Provides 'awk'
-      pkgs.bc             # Provides 'bc'
       pkgs.iputils        # Provides 'ping'
       pkgs.gnugrep        # Provides 'grep'
       pkgs.systemd        # Provides 'resolvectl' / 'systemctl'
@@ -94,7 +100,7 @@ in
 
   # 2. Systemd Timer to run the service periodically
   systemd.timers.dns-optimizer = {
-    description = "Timer to run the DNS Latency Optimizer every 15 minutes";
+    description = "Timer to run the DNS Latency Optimizer every 6 hours";
     wantedBy = [ "timers.target" ];
     timerConfig = {
       OnBootSec = "2m";         

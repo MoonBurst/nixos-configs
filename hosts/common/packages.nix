@@ -17,7 +17,6 @@
     ripgrep                     # Better than grep
     psmisc                      # fuser, killall, etc.
     gawk                        # Pattern scanning/processing
-    bc                          # Calculator for scripts
     xdg-utils                   # Desktop integration tools
     tree                        # Directory visualization
     wl-clipboard                # wl-copy/paste

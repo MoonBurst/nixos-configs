@@ -2,24 +2,50 @@
 # Author: Ruben Lopez (Logon84)
 # Description: A shell script to switch pipewire sinks (outputs). Optinally it requires notify-send.sh for showing notifications.
 
-# Add sink names (separated with '|') to SKIP while switching with this script. Choose names to skip from the output of this command:
-# wpctl status -n | grep -zoP '(?<=Sinks:)(?s).*?(?=├─)' | grep -a "vol:"
-# if no skip names are added, this script will switch between every available audio sink (output).
-SINKS_TO_SKIP=("other_sink_name1|Blue_Microphones|iec958-stereo")
+# Sink names that match this regex are skipped while switching.
+SINKS_TO_SKIP_REGEX='other_sink_name1|Blue_Microphones|iec958-stereo'
 
-#Create array of sink names to switch to
-declare -a SINKS_TO_SWITCH=($(wpctl status -n | grep -zoP '(?<=Sinks:)(?s).*?(?=├─)' | grep -a "vol:" | tr -d \* | awk '{print ($3)}' | grep -Ev $SINKS_TO_SKIP))
-SINK_ELEMENTS=$(echo ${#SINKS_TO_SWITCH[@]})
+status=$(wpctl status -n)
 
-#get current sink name and array position
-ACTIVE_SINK_NAME=$(wpctl status -n | grep -zoP '(?<=Sinks:)(?s).*?(?=├─)' | grep -a '*' | awk '{print ($4)}')
-ACTIVE_ARRAY_INDEX=$(echo ${SINKS_TO_SWITCH[@]/$ACTIVE_SINK_NAME//} | cut -d/ -f1 | wc -w | tr -d ' ')
+declare -a SINK_IDS=()
+declare -a SINK_NAMES=()
+ACTIVE_SINK_NAME=''
 
-#get next array name and then its ID to switch to
-NEXT_ARRAY_INDEX=$((($ACTIVE_ARRAY_INDEX+1)%$SINK_ELEMENTS))
-NEXT_SINK_NAME=${SINKS_TO_SWITCH[$NEXT_ARRAY_INDEX]}
-NEXT_SINK_ID=$(wpctl status -n | grep -zoP '(?<=Sinks:)(?s).*?(?=├─)' | grep -a $NEXT_SINK_NAME | awk '{print ($2+0)}')
+while IFS=$'\t' read -r id active name; do
+  [ -n "$id" ] || continue
+  if [[ "$name" =~ $SINKS_TO_SKIP_REGEX ]]; then
+    continue
+  fi
+  SINK_IDS+=("$id")
+  SINK_NAMES+=("$name")
+  if [ "$active" = "1" ]; then
+    ACTIVE_SINK_NAME="$name"
+  fi
+done < <(printf '%s\n' "$status" | awk '
+  /Sinks:/ { in_sinks = 1; next }
+  in_sinks && /^[[:space:]]*[├└]─/ { in_sinks = 0 }
+  in_sinks && match($0, /[0-9]+\. [^[]+/) {
+    text = substr($0, RSTART, RLENGTH)
+    sub(/[[:space:]]+$/, "", text)
+    name = text
+    sub(/^[0-9]+\. /, "", name)
+    id = text
+    sub(/\. .*$/, "", id)
+    active = ($0 ~ /\*/) ? 1 : 0
+    print id "\t" active "\t" name
+  }')
 
-#switch to sink & notify
-wpctl set-default $NEXT_SINK_ID
-#notify-send.sh -s $(</tmp/sss.id) || true && notify-send.sh Audioswitch "Switching to $NEXT_SINK_ID : $NEXT_SINK_NAME" -p > /tmp/sss.id || true
+SINK_ELEMENTS=${#SINK_NAMES[@]}
+if [ "$SINK_ELEMENTS" -eq 0 ]; then
+  exit 0
+fi
+
+NEXT_ARRAY_INDEX=0
+for i in "${!SINK_NAMES[@]}"; do
+  if [ "${SINK_NAMES[$i]}" = "$ACTIVE_SINK_NAME" ]; then
+    NEXT_ARRAY_INDEX=$(((i + 1) % SINK_ELEMENTS))
+    break
+  fi
+done
+
+wpctl set-default "${SINK_IDS[$NEXT_ARRAY_INDEX]}"

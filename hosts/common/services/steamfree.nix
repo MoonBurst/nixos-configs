@@ -81,6 +81,7 @@ let
     export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
 
     ${pkgs.systemd}/bin/journalctl --follow --lines=0 --unit=archisteamfarm --output=cat \
+      --grep 'ClaimFree(App|Sub)' \
       | while IFS= read -r line; do
         ${claimLineScript} "$line" || true
       done

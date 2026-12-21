@@ -116,7 +116,6 @@ services.adguardhome = {
 networking.nameservers = [ "127.0.0.1" ];
 
   # --- PAM Lockscreen Configuration ---
-  security.pam.services.quickshell.enableGnomeKeyring = true;
   security.pam.services.swaylock.enableGnomeKeyring = true;
 
   services.gnome.gnome-keyring.enable = true;

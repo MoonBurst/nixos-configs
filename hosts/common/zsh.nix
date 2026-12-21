@@ -67,18 +67,7 @@
         local MOONBEAUTY_SETTINGS="$HOME/.config/moonbeauty/settings.json"
         if [ -f "$MOONBEAUTY_SETTINGS" ]; then
           if [ -f "$AGE_KEY" ]; then
-            if bash "$FLAKE_PATH/hosts/common/scripts/backup-moonbeauty.sh"; then
-              if ! git -C "$FLAKE_PATH" diff --quiet -- resources.tar; then
-                git -C "$FLAKE_PATH" add resources.tar && \
-                  git -C "$FLAKE_PATH" commit -m "update encrypted backup archive" -- resources.tar || \
-                  echo "Warning: Failed to commit resources.tar."
-              fi
-              local AHEAD=$(git -C "$FLAKE_PATH" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
-              if [ "$AHEAD" -gt 0 ]; then
-                git -C "$FLAKE_PATH" push origin main || \
-                  echo "Warning: Failed to push resources.tar."
-              fi
-            else
+            if ! bash "$FLAKE_PATH/hosts/common/scripts/backup-moonbeauty.sh"; then
               echo "Warning: Moonbeauty backup failed."
             fi
           else

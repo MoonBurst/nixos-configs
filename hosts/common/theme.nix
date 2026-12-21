@@ -51,7 +51,6 @@ in
     inputs.moon-numix.packages.${pkgs.stdenv.hostPlatform.system}.default
     pkgs.glib
     pkgs.gsettings-desktop-schemas
-    pkgs.quickshell
   ];
 
   fonts = {

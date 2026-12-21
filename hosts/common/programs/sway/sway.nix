@@ -11,7 +11,7 @@
 
   wayland.windowManager.sway = {
     enable = true;
-    systemd.enable = true; # Automatically starts graphical-session.target (which triggers Quickshell)
+    systemd.enable = true; # Automatically starts graphical-session.target
 
     checkConfig = false;
 
@@ -40,7 +40,7 @@
         }
         {
           # Locks the screen exactly once when you first log in to Sway, never on reloads
-          command = "quickshell ipc lockscreen lock";
+          command = "~/.local/bin/moonbeauty --lockscreen";
           always = false;
         }
       ];

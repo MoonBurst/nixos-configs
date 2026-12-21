@@ -8,19 +8,6 @@ let
       let
         normalUsers = builtins.attrNames (lib.filterAttrs (n: v: v.isNormalUser) config.users.users);
       in if normalUsers != [] then builtins.head normalUsers else "root";
-
-  # Fixed hook using /run/wrappers/bin/su for proper permissions and pathing
-  preUpgradeScript = pkgs.writeScript "pre-upgrade-hook" ''
-    #!${pkgs.runtimeShell}
-    # 1. Update root channels
-    ${pkgs.nix}/bin/nix-channel --update
-
-    # 2. Update user channels if targetUser isn't root
-    if [ "${targetUser}" != "root" ]; then
-      echo "Updating channels for ${targetUser}..."
-      /run/wrappers/bin/su - ${targetUser} -c '${pkgs.nix}/bin/nix-channel --update' || true
-    fi
-  '';
 in
 {
   system.autoUpgrade = {
@@ -34,11 +21,6 @@ in
     randomizedDelaySec = "30min";
     allowReboot = false;
   };
-
-  # Execute the pre-upgrade script with full privileges
-  systemd.services.nixos-upgrade.serviceConfig.ExecStartPre = [
-    "!${preUpgradeScript}"
-  ];
 
   systemd.services."notify-update-failure" = {
     description = "Capture logs and send critical desktop notification on upgrade failure";

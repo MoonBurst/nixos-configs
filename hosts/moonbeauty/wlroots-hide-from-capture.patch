@@ -1,0 +1,478 @@
+diff --git a/include/wlr/types/wlr_output.h b/include/wlr/types/wlr_output.h
+index 4485b36..b49f08a 100644
+--- a/include/wlr/types/wlr_output.h
++++ b/include/wlr/types/wlr_output.h
+@@ -250,6 +250,13 @@ struct wlr_output {
+ 
+ 	int attach_render_locks; // number of locks forcing rendering
+ 
++	// Optional buffer set by the compositor around wlr_output_commit_state().
++	// When non-NULL, capture protocols (wlr-screencopy, ext-image-copy-capture)
++	// copy from this buffer instead of the committed output buffer. The
++	// compositor must keep the buffer locked until the commit signal has been
++	// emitted, and reset this field to NULL afterwards.
++	struct wlr_buffer *capture_buffer;
++
+ 	struct wl_list cursors; // wlr_output_cursor.link
+ 	struct wlr_output_cursor *hardware_cursor;
+ 	struct wlr_swapchain *cursor_swapchain;
+diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
+index 6c627b1..7742cdd 100644
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -66,6 +66,10 @@ struct wlr_scene_node {
+ 	struct wl_list link; // wlr_scene_tree.children
+ 
+ 	bool enabled;
++	// When true, this node and its children are omitted when rendering for
++	// capture clients (e.g. screen recording or screenshots). The node is
++	// still rendered on normal outputs.
++	bool hidden_from_capture;
+ 	int x, y; // relative to parent
+ 
+ 	struct {
+@@ -300,6 +304,12 @@ void wlr_scene_node_destroy(struct wlr_scene_node *node);
+  * implicitly disabled as well.
+  */
+ void wlr_scene_node_set_enabled(struct wlr_scene_node *node, bool enabled);
++
++/**
++ * Set whether this node (and its children) is omitted when rendering a frame
++ * with wlr_scene_output_state_options.for_capture set.
++ */
++void wlr_scene_node_set_hidden_from_capture(struct wlr_scene_node *node, bool hidden);
+ /**
+  * Set the position of the node relative to its parent.
+  */
+@@ -610,6 +620,20 @@ struct wlr_scene_output_state_options {
+ 	 * wlr_output_state or output size if not specified.
+ 	 */
+ 	struct wlr_swapchain *swapchain;
++
++	/**
++	 * Render the scene the way capture clients should see it: scene nodes
++	 * marked as hidden from capture (and their children) are omitted, and the
++	 * whole frame is re-rendered.
++	 */
++	bool for_capture;
++
++	/**
++	 * Optional output whose software cursors are added to the rendered frame.
++	 * Only used when for_capture is set. If NULL, the scene output's own
++	 * output is used.
++	 */
++	struct wlr_output *cursor_output;
+ };
+ 
+ /**
+diff --git a/types/ext_image_capture_source_v1/output.c b/types/ext_image_capture_source_v1/output.c
+index 0e3a578..ef768e1 100644
+--- a/types/ext_image_capture_source_v1/output.c
++++ b/types/ext_image_capture_source_v1/output.c
+@@ -133,13 +133,15 @@ static void source_handle_output_commit(struct wl_listener *listener,
+ 	}
+ 
+ 	if (event->state->committed & WLR_OUTPUT_STATE_BUFFER) {
+-		struct wlr_buffer *buffer = event->state->buffer;
++		bool capture = source->output->capture_buffer != NULL;
++		struct wlr_buffer *buffer = capture ?
++			source->output->capture_buffer : event->state->buffer;
+ 
+ 		pixman_region32_t full_damage;
+ 		pixman_region32_init_rect(&full_damage, 0, 0, buffer->width, buffer->height);
+ 
+ 		const pixman_region32_t *damage;
+-		if (event->state->committed & WLR_OUTPUT_STATE_DAMAGE) {
++		if (!capture && (event->state->committed & WLR_OUTPUT_STATE_DAMAGE)) {
+ 			damage = &event->state->damage;
+ 		} else {
+ 			damage = &full_damage;
+diff --git a/types/ext_image_capture_source_v1/scene.c b/types/ext_image_capture_source_v1/scene.c
+index 7d4b892..d1363e3 100644
+--- a/types/ext_image_capture_source_v1/scene.c
++++ b/types/ext_image_capture_source_v1/scene.c
+@@ -91,7 +91,10 @@ static void source_render(struct scene_node_source *source) {
+ 	wlr_output_state_init(&state);
+ 	wlr_output_state_set_enabled(&state, true);
+ 	wlr_output_state_set_custom_mode(&state, extents.width, extents.height, 0);
+-	bool ok = wlr_scene_output_build_state(scene_output, &state, NULL) &&
++	struct wlr_scene_output_state_options options = {
++		.for_capture = true,
++	};
++	bool ok = wlr_scene_output_build_state(scene_output, &state, &options) &&
+ 		wlr_output_commit_state(scene_output->output, &state);
+ 	wlr_output_state_finish(&state);
+ 
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+index 7bc8b76..9233529 100644
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -218,8 +218,9 @@ typedef bool (*scene_node_box_iterator_func_t)(struct wlr_scene_node *node,
+ 	int sx, int sy, void *data);
+ 
+ static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box,
+-		scene_node_box_iterator_func_t iterator, void *user_data, int lx, int ly) {
+-	if (!node->enabled) {
++		scene_node_box_iterator_func_t iterator, void *user_data, int lx, int ly,
++		bool for_capture) {
++	if (!node->enabled || (for_capture && node->hidden_from_capture)) {
+ 		return false;
+ 	}
+ 
+@@ -228,7 +229,8 @@ static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box
+ 		struct wlr_scene_tree *scene_tree = wlr_scene_tree_from_node(node);
+ 		struct wlr_scene_node *child;
+ 		wl_list_for_each_reverse(child, &scene_tree->children, link) {
+-			if (_scene_nodes_in_box(child, box, iterator, user_data, lx + child->x, ly + child->y)) {
++			if (_scene_nodes_in_box(child, box, iterator, user_data,
++					lx + child->x, ly + child->y, for_capture)) {
+ 				return true;
+ 			}
+ 		}
+@@ -249,11 +251,12 @@ static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box
+ }
+ 
+ static bool scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box,
+-		scene_node_box_iterator_func_t iterator, void *user_data) {
++		scene_node_box_iterator_func_t iterator, void *user_data,
++		bool for_capture) {
+ 	int x, y;
+ 	wlr_scene_node_coords(node, &x, &y);
+ 
+-	return _scene_nodes_in_box(node, box, iterator, user_data, x, y);
++	return _scene_nodes_in_box(node, box, iterator, user_data, x, y, for_capture);
+ }
+ 
+ static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
+@@ -669,7 +672,7 @@ static void scene_update_region(struct wlr_scene *scene,
+ 	};
+ 
+ 	// update node visibility and output enter/leave events
+-	scene_nodes_in_box(&scene->tree.node, &data.update_box, scene_node_update_iterator, &data);
++	scene_nodes_in_box(&scene->tree.node, &data.update_box, scene_node_update_iterator, &data, false);
+ 
+ 	pixman_region32_fini(&visible);
+ }
+@@ -1250,6 +1253,10 @@ void wlr_scene_node_set_enabled(struct wlr_scene_node *node, bool enabled) {
+ 	scene_node_update(node, &visible);
+ }
+ 
++void wlr_scene_node_set_hidden_from_capture(struct wlr_scene_node *node, bool hidden) {
++	node->hidden_from_capture = hidden;
++}
++
+ void wlr_scene_node_set_position(struct wlr_scene_node *node, int x, int y) {
+ 	if (node->x == x && node->y == y) {
+ 		return;
+@@ -1424,7 +1431,7 @@ struct wlr_scene_node *wlr_scene_node_at(struct wlr_scene_node *node,
+ 		.ly = ly
+ 	};
+ 
+-	if (scene_nodes_in_box(node, &box, scene_node_at_iterator, &data)) {
++	if (scene_nodes_in_box(node, &box, scene_node_at_iterator, &data, false)) {
+ 		if (nx) {
+ 			*nx = data.rx;
+ 		}
+@@ -1441,6 +1448,9 @@ struct render_list_entry {
+ 	struct wlr_scene_node *node;
+ 	bool highlight_transparent_region;
+ 	int x, y;
++	// For capture renders, the region of this node that is visible.
++	pixman_region32_t visible;
++	bool visible_initialized;
+ };
+ 
+ static float get_luminance_multiplier(const struct wlr_color_luminances *src_lum,
+@@ -1453,7 +1463,11 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
+ 
+ 	pixman_region32_t render_region;
+ 	pixman_region32_init(&render_region);
+-	pixman_region32_copy(&render_region, &node->visible);
++	if (entry->visible_initialized) {
++		pixman_region32_copy(&render_region, &entry->visible);
++	} else {
++		pixman_region32_copy(&render_region, &node->visible);
++	}
+ 	pixman_region32_translate(&render_region, -data->logical.x, -data->logical.y);
+ 	logical_to_buffer_coords(&render_region, data, true);
+ 	pixman_region32_intersect(&render_region, &render_region, &data->damage);
+@@ -1915,8 +1929,23 @@ struct render_list_constructor_data {
+ 	bool calculate_visibility;
+ 	bool highlight_transparent_region;
+ 	bool fractional_scale;
++	bool for_capture;
++	// Region not yet covered by nodes above the current one, in scene coords.
++	pixman_region32_t remaining_visible;
+ };
+ 
++static void scene_output_clear_capture_visible(
++		struct wlr_scene_output *scene_output) {
++	struct render_list_entry *entries = scene_output->render_list.data;
++	size_t len = scene_output->render_list.size / sizeof(*entries);
++	for (size_t i = 0; i < len; i++) {
++		if (entries[i].visible_initialized) {
++			pixman_region32_fini(&entries[i].visible);
++			entries[i].visible_initialized = false;
++		}
++	}
++}
++
+ static bool scene_buffer_is_black_opaque(struct wlr_scene_buffer *scene_buffer) {
+ 	return scene_buffer->is_single_pixel_buffer &&
+ 		scene_buffer->single_pixel_buffer_color[0] == 0 &&
+@@ -1938,7 +1967,8 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
+ 	// black rect, we can ignore rendering everything under the rect, and
+ 	// unless fractional scale is used even the rect itself (to avoid running
+ 	// into issues regarding damage region expansion).
+-	if (node->type == WLR_SCENE_NODE_RECT && data->calculate_visibility &&
++	if (!data->for_capture && node->type == WLR_SCENE_NODE_RECT &&
++			data->calculate_visibility &&
+ 			(!data->fractional_scale || data->render_list->size == 0)) {
+ 		struct wlr_scene_rect *rect = wlr_scene_rect_from_node(node);
+ 		float *black = (float[4]){ 0.f, 0.f, 0.f, 1.f };
+@@ -1949,7 +1979,8 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
+ 	}
+ 
+ 	// Apply the same special-case to black opaque single-pixel buffers
+-	if (node->type == WLR_SCENE_NODE_BUFFER && data->calculate_visibility &&
++	if (!data->for_capture && node->type == WLR_SCENE_NODE_BUFFER &&
++			data->calculate_visibility &&
+ 			(!data->fractional_scale || data->render_list->size == 0)) {
+ 		struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_from_node(node);
+ 
+@@ -1958,20 +1989,38 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
+ 		}
+ 	}
+ 
+-	pixman_region32_t intersection;
+-	pixman_region32_init(&intersection);
+-	pixman_region32_intersect_rect(&intersection, &node->visible,
+-			data->box.x, data->box.y,
+-			data->box.width, data->box.height);
+-	if (pixman_region32_empty(&intersection)) {
+-		pixman_region32_fini(&intersection);
+-		return false;
+-	}
++	pixman_region32_t visible;
++	pixman_region32_init(&visible);
++	if (data->for_capture) {
++		int width, height;
++		scene_node_get_size(node, &width, &height);
++		pixman_region32_intersect_rect(&visible, &data->remaining_visible,
++			lx, ly, width, height);
++		if (pixman_region32_empty(&visible)) {
++			pixman_region32_fini(&visible);
++			return false;
++		}
+ 
+-	pixman_region32_fini(&intersection);
++		// Occlude everything below this node for the capture render.
++		pixman_region32_t opaque;
++		pixman_region32_init(&opaque);
++		scene_node_opaque_region(node, lx, ly, &opaque);
++		pixman_region32_subtract(&data->remaining_visible,
++			&data->remaining_visible, &opaque);
++		pixman_region32_fini(&opaque);
++	} else {
++		pixman_region32_intersect_rect(&visible, &node->visible,
++				data->box.x, data->box.y,
++				data->box.width, data->box.height);
++		if (pixman_region32_empty(&visible)) {
++			pixman_region32_fini(&visible);
++			return false;
++		}
++	}
+ 
+ 	struct render_list_entry *entry = wl_array_add(data->render_list, sizeof(*entry));
+ 	if (!entry) {
++		pixman_region32_fini(&visible);
+ 		return false;
+ 	}
+ 
+@@ -1981,6 +2030,12 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
+ 		.y = ly,
+ 		.highlight_transparent_region = data->highlight_transparent_region,
+ 	};
++	if (data->for_capture) {
++		entry->visible = visible;
++		entry->visible_initialized = true;
++	} else {
++		pixman_region32_fini(&visible);
++	}
+ 
+ 	return false;
+ }
+@@ -2378,17 +2433,28 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 	render_data.logical.width = render_data.trans_width / render_data.scale;
+ 	render_data.logical.height = render_data.trans_height / render_data.scale;
+ 
++	scene_output_clear_capture_visible(scene_output);
++
+ 	struct render_list_constructor_data list_con = {
+ 		.box = render_data.logical,
+ 		.render_list = &scene_output->render_list,
+ 		.calculate_visibility = scene_output->scene->calculate_visibility,
+ 		.highlight_transparent_region = scene_output->scene->highlight_transparent_region,
+ 		.fractional_scale = floor(render_data.scale) != render_data.scale,
++		.for_capture = options->for_capture,
+ 	};
++	if (options->for_capture) {
++		pixman_region32_init_rect(&list_con.remaining_visible,
++			render_data.logical.x, render_data.logical.y,
++			render_data.logical.width, render_data.logical.height);
++	}
+ 
+ 	list_con.render_list->size = 0;
+ 	scene_nodes_in_box(&scene_output->scene->tree.node, &list_con.box,
+-		construct_render_list_iterator, &list_con);
++		construct_render_list_iterator, &list_con, options->for_capture);
++	if (options->for_capture) {
++		pixman_region32_fini(&list_con.remaining_visible);
++	}
+ 	array_realloc(list_con.render_list, list_con.render_list->size);
+ 
+ 	struct render_list_entry *list_data = list_con.render_list->data;
+@@ -2443,8 +2509,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 	// - There are no color transforms that need to be applied
+ 	// - Damage highlight debugging is not enabled
+ 	enum scene_direct_scanout_result scanout_result = SCANOUT_INELIGIBLE;
+-	if (options->color_transform == NULL && !render_gamma_lut && list_len == 1
+-			&& debug_damage != WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
++	if (!options->for_capture && options->color_transform == NULL &&
++			!render_gamma_lut && list_len == 1 &&
++			debug_damage != WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
+ 		scanout_result = scene_entry_try_direct_scanout(&list_data[0], state, &render_data);
+ 	}
+ 
+@@ -2475,12 +2542,18 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 			timespec_sub(&duration, &end_time, &start_time);
+ 			timer->pre_render_duration = timespec_to_nsec(&duration);
+ 		}
++		if (options->for_capture) {
++			scene_output_clear_capture_visible(scene_output);
++		}
+ 		return true;
+ 	}
+ 
+ 	struct wlr_swapchain *swapchain = options->swapchain;
+ 	if (!swapchain) {
+ 		if (!wlr_output_configure_primary_swapchain(output, state, &output->swapchain)) {
++			if (options->for_capture) {
++				scene_output_clear_capture_visible(scene_output);
++			}
+ 			return false;
+ 		}
+ 
+@@ -2489,6 +2562,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 
+ 	struct wlr_buffer *buffer = wlr_swapchain_acquire(swapchain);
+ 	if (buffer == NULL) {
++		if (options->for_capture) {
++			scene_output_clear_capture_visible(scene_output);
++		}
+ 		return false;
+ 	}
+ 
+@@ -2512,6 +2588,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 		if (!scene_output_combine_color_transforms(scene_output, options->color_transform,
+ 				output_description, render_gamma_lut)) {
+ 			wlr_buffer_unlock(buffer);
++			if (options->for_capture) {
++				scene_output_clear_capture_visible(scene_output);
++			}
+ 			return false;
+ 		}
+ 	}
+@@ -2526,6 +2605,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 	});
+ 	if (render_pass == NULL) {
+ 		wlr_buffer_unlock(buffer);
++		if (options->for_capture) {
++			scene_output_clear_capture_visible(scene_output);
++		}
+ 		return false;
+ 	}
+ 
+@@ -2535,6 +2617,11 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 	wlr_damage_ring_rotate_buffer(&scene_output->damage_ring, buffer,
+ 		&render_data.damage);
+ 
++	if (options->for_capture) {
++		pixman_region32_union_rect(&render_data.damage, &render_data.damage,
++			0, 0, buffer->width, buffer->height);
++	}
++
+ 	pixman_region32_t background;
+ 	pixman_region32_init(&background);
+ 	pixman_region32_copy(&background, &render_data.damage);
+@@ -2554,7 +2641,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 			pixman_region32_t opaque;
+ 			pixman_region32_init(&opaque);
+ 			scene_node_opaque_region(entry->node, entry->x, entry->y, &opaque);
+-			pixman_region32_intersect(&opaque, &opaque, &entry->node->visible);
++			const pixman_region32_t *entry_visible = entry->visible_initialized ?
++				&entry->visible : &entry->node->visible;
++			pixman_region32_intersect(&opaque, &opaque, entry_visible);
+ 
+ 			pixman_region32_translate(&opaque, -scene_output->x, -scene_output->y);
+ 			logical_to_buffer_coords(&opaque, &render_data, false);
+@@ -2616,7 +2705,12 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 		}
+ 	}
+ 
+-	wlr_output_add_software_cursors_to_render_pass(output, render_pass, &render_data.damage);
++	struct wlr_output *cursor_output = output;
++	if (options->for_capture && options->cursor_output != NULL) {
++		cursor_output = options->cursor_output;
++	}
++	wlr_output_add_software_cursors_to_render_pass(cursor_output, render_pass,
++		&render_data.damage);
+ 	pixman_region32_fini(&render_data.damage);
+ 
+ 	if (!wlr_render_pass_submit(render_pass)) {
+@@ -2625,9 +2719,16 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 		// if we failed to render the buffer, it will have undefined contents
+ 		// Trash the damage ring
+ 		wlr_damage_ring_add_whole(&scene_output->damage_ring);
++		if (options->for_capture) {
++			scene_output_clear_capture_visible(scene_output);
++		}
+ 		return false;
+ 	}
+ 
++	if (options->for_capture) {
++		scene_output_clear_capture_visible(scene_output);
++	}
++
+ 	wlr_output_state_set_buffer(state, buffer);
+ 	wlr_buffer_unlock(buffer);
+ 
+diff --git a/types/wlr_screencopy_v1.c b/types/wlr_screencopy_v1.c
+index 9916a60..09e6353 100644
+--- a/types/wlr_screencopy_v1.c
++++ b/types/wlr_screencopy_v1.c
+@@ -299,9 +299,14 @@ static void frame_handle_output_commit(struct wl_listener *listener,
+ 		return;
+ 	}
+ 
++	bool capture = output->capture_buffer != NULL;
+ 	if (frame->with_damage) {
+ 		struct screencopy_damage *damage =
+ 			screencopy_damage_get_or_create(frame->client, output);
++		if (damage && capture) {
++			pixman_region32_union_rect(&damage->damage, &damage->damage,
++				0, 0, frame->box.width, frame->box.height);
++		}
+ 		if (damage && pixman_region32_empty(&damage->damage)) {
+ 			return;
+ 		}
+@@ -310,7 +315,8 @@ static void frame_handle_output_commit(struct wl_listener *listener,
+ 	wl_list_remove(&frame->output_commit.link);
+ 	wl_list_init(&frame->output_commit.link);
+ 
+-	struct wlr_buffer *src_buffer = event->state->buffer;
++	struct wlr_buffer *src_buffer = capture ?
++		output->capture_buffer : event->state->buffer;
+ 	if (frame->box.x < 0 || frame->box.y < 0 ||
+ 			frame->box.x + frame->box.width > src_buffer->width ||
+ 			frame->box.y + frame->box.height > src_buffer->height) {

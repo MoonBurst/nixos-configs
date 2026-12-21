@@ -36,6 +36,5 @@
 
   environment.systemPackages = [
     pkgs.pavucontrol
-    pkgs.pipewire
   ];
 }

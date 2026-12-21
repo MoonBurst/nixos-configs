@@ -6,6 +6,15 @@ let
   # ============================================================================
   readspeed = "+20%";
 
+  # ONNX Runtime provider: "cpu", "rocm" or "migraphx" (AMD GPU).
+  # A GPU provider falls back to CPU if it is not available.
+  ortProvider = "cpu";
+  ortThreads = 8;
+  # "arena" = lowest RAM (~510MB worker RSS with trim), same speed as the old
+  # default; "pattern" = ~745MB and slightly faster; "0" = ~1GB, fastest;
+  # "1" = ~510MB, slower.
+  ortLean = "arena";
+
   # Directory holding hubert.onnx, sage_gen.onnx, meta.json (exported once)
   onnxDir = "$HOME/.local/share/sage-tts/onnx";
 
@@ -37,129 +46,36 @@ let
     };
   };
 
-  pythonPkgs = pkgs.python3Packages;
+  onnxruntime = pkgs.onnxruntime;
 
-  praatParselmouthPkg = pythonPkgs.buildPythonPackage rec {
-    pname = "praat-parselmouth";
-    version = "0.4.7";
-    format = "wheel";
-    src = pythonPkgs.fetchPypi {
-      pname = "praat_parselmouth";
-      inherit version format;
-      dist = "cp313";
-      python = "cp313";
-      abi = "cp313";
-      platform = "manylinux2014_x86_64.manylinux_2_17_x86_64";
-      hash = "sha256-wi2fgJhOkRYuO+ExCWN/Xf4Q0spNOxXt1+eCVQumJ/E=";
+  # Native C++ voice-conversion worker (ONNX Runtime C++ API, no Python).
+  rvcWorker = pkgs.stdenv.mkDerivation {
+    pname = "sage-rvc-worker";
+    version = "0.2.0";
+    dontUnpack = true;
+
+    buildPhase = ''
+      runHook preBuild
+      c++ -O2 -std=c++17 ${./sage-rvc-worker.cpp} \
+        -I${onnxruntime.dev}/include/onnxruntime \
+        -L${onnxruntime}/lib -lonnxruntime \
+        -o sage-rvc-worker
+      runHook postBuild
+    '';
+
+    installPhase = ''
+      runHook preInstall
+      mkdir -p $out/bin
+      install -m755 sage-rvc-worker $out/bin/sage-rvc-worker
+      runHook postInstall
+    '';
+
+    meta = {
+      description = "Sage RVC ONNX voice-conversion worker (C++, no Python)";
+      license = lib.licenses.mit;
+      platforms = [ "x86_64-linux" ];
     };
-
-    nativeBuildInputs = [ pkgs.autoPatchelfHook ];
-    buildInputs = [ pkgs.stdenv.cc.cc.lib ];
-    propagatedBuildInputs = [ pythonPkgs.numpy ];
-    doCheck = false;
-    pythonImportsCheck = [ "parselmouth" ];
-    meta.description = "Praat bindings used for pitch (F0) analysis";
   };
-
-  # Slim environment: no torch, fairseq, librosa, numba or ROCm.
-  # onnxruntime itself is loaded from ~/.local/share/sage-tts/ort (see worker).
-  pythonEnv = pkgs.python3.withPackages (ps: with ps; [
-    numpy
-    scipy
-    soundfile
-  ] ++ [ praatParselmouthPkg ]);
-
-  # ============================================================================
-  # PYTHON ONNX WORKER (voice conversion only; protocol over stdin/stdout)
-  #   in:  "<input.wav>\t<output.wav>\n"
-  #   out: "READY\n" once at startup, then "OK\n" or "ERR <msg>\n" per request
-  # ============================================================================
-  rvcWorkerScript = pkgs.writeText "sage-rvc-worker.py" ''
-    import os
-    import sys
-    import json
-    import math
-
-    # onnxruntime lives in ~/.local; appended so the Nix numpy always wins
-    sys.path.append(os.path.expanduser("~/.local/share/sage-tts/ort"))
-
-    # Keep the protocol channel clean: library stdout goes to stderr (journalctl)
-    proto = os.fdopen(os.dup(1), "w")
-    os.dup2(2, 1)
-
-    import numpy as np
-    import onnxruntime as ort
-    import soundfile as sf
-    import parselmouth
-    from scipy.signal import resample_poly
-
-    D = os.environ["SAGE_ONNX_DIR"]
-    META = json.load(open(D + "/meta.json"))
-
-    so = ort.SessionOptions()
-    so.intra_op_num_threads = int(os.environ.get("SAGE_ORT_THREADS", "4"))
-    if os.environ.get("SAGE_ORT_LEAN") == "1":
-        # trades some speed for lower memory growth
-        so.enable_cpu_mem_arena = False
-        so.enable_mem_pattern = False
-
-    PROV = ["CPUExecutionProvider"]
-    HUB = ort.InferenceSession(D + "/hubert.onnx", so, providers=PROV)
-    GEN = ort.InferenceSession(D + "/sage_gen.onnx", so, providers=PROV)
-
-    MMIN = 1127 * math.log(1 + 50 / 700)
-    MMAX = 1127 * math.log(1 + 1100 / 700)
-
-
-    def convert(src, dst):
-        audio, sr = sf.read(src, dtype="float32")
-        if audio.ndim > 1:
-            audio = audio.mean(axis=1)
-        if sr != 16000:
-            g = math.gcd(sr, 16000)
-            audio = resample_poly(audio, 16000 // g, sr // g).astype(np.float32)
-
-        feats = HUB.run(None, {"source": audio[None, :]})[0]
-        feats = np.repeat(feats, 2, axis=1)
-
-        f0 = parselmouth.Sound(audio.astype(np.float64), 16000).to_pitch_ac(
-            time_step=0.01, voicing_threshold=0.6,
-            pitch_floor=50, pitch_ceiling=1100).selected_array["frequency"]
-        n = min(feats.shape[1], len(f0))
-        feats, f0 = feats[:, :n], f0[:n].astype(np.float32)
-
-        mel = 1127 * np.log(1 + f0 / 700)
-        v = mel > 0
-        mel[v] = (mel[v] - MMIN) * 254 / (MMAX - MMIN) + 1
-        coarse = np.rint(np.clip(mel, 1, 255)).astype(np.int64)[None, :]
-
-        out = GEN.run(None, {
-            "phone": feats.astype(np.float32),
-            "lengths": np.array([n], dtype=np.int64),
-            "pitch": coarse,
-            "pitchf": f0[None, :],
-            "sid": np.array([0], dtype=np.int64),
-        })[0]
-        sf.write(dst, out.reshape(-1), META["tgt_sr"])
-
-
-    def main():
-        print("READY", file=proto, flush=True)
-        for line in sys.stdin:
-            line = line.rstrip("\n")
-            if not line:
-                continue
-            try:
-                src, dst = line.split("\t", 1)
-                convert(src, dst)
-                print("OK", file=proto, flush=True)
-            except Exception as e:
-                print(f"ERR {e}", file=proto, flush=True)
-
-
-    if __name__ == "__main__":
-        main()
-  '';
 
   # ============================================================================
   # RUST DAEMON (std only, no crates)
@@ -177,11 +93,14 @@ let
 
     const SOCKET_PATH: &str = "/tmp/sage_tts.sock";
 
-    fn atempo_filter(speed: &str) -> String {
+    // Piper's --length_scale sets speech speed natively (no ffmpeg step).
+    // The factor 1.4 is calibrated against the old ffmpeg atempo pace:
+    // speed 1.2x -> length_scale ~0.767, 1.4x -> 0.60, 0.8x -> 1.35.
+    fn length_scale_for(speed: &str) -> String {
         let v: f64 = speed.trim().trim_end_matches('%').parse().unwrap_or(0.0);
-        // ffmpeg's atempo only accepts 0.5..=2.0 per instance
-        let m = (1.0 + v / 100.0).clamp(0.5, 2.0);
-        format!("atempo={:.2}", m)
+        let s = (1.0 + v / 100.0).clamp(0.5, 2.0);
+        let ls = (1.0 - 1.4 * (1.0 - 1.0 / s)).clamp(0.05, 5.0);
+        format!("{:.4}", ls)
     }
 
     fn list_wavs(dir: &Path) -> BTreeSet<PathBuf> {
@@ -201,6 +120,7 @@ let
 
     struct Piper {
         model: String,
+        length_scale: String,
         out_dir: PathBuf,
         child: Child,
         stdin: ChildStdin,
@@ -232,7 +152,7 @@ let
     }
 
     impl Piper {
-        fn start(model: &str) -> io::Result<Piper> {
+        fn start(model: &str, length_scale: &str) -> io::Result<Piper> {
             ensure_piper_model(model);
             cleanup_stale_piper_dirs();
             let out_dir = PathBuf::from(format!("/tmp/sage_piper_{}", std::process::id()));
@@ -241,19 +161,20 @@ let
             let mut child = Command::new("piper")
                 .args(["--model", model, "--output_dir"])
                 .arg(&out_dir)
+                .args(["--length_scale", length_scale])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
                 .spawn()?;
             let stdin = child.stdin.take().expect("piper stdin");
             eprintln!("Resident Piper process started (model loaded once, reused per call).");
-            Ok(Piper { model: model.to_string(), out_dir, child, stdin })
+            Ok(Piper { model: model.to_string(), length_scale: length_scale.to_string(), out_dir, child, stdin })
         }
 
         fn restart(&mut self) -> bool {
             let _ = self.child.kill();
             let _ = self.child.wait();
-            match Piper::start(&self.model.clone()) {
+            match Piper::start(&self.model.clone(), &self.length_scale.clone()) {
                 Ok(p) => {
                     *self = p;
                     true
@@ -296,7 +217,7 @@ let
                     new_file = Some(p.clone());
                     break;
                 }
-                sleep(Duration::from_millis(10));
+                sleep(Duration::from_millis(4));
             }
 
             let Some(file) = new_file else {
@@ -304,22 +225,17 @@ let
                 return None;
             };
 
-            // Wait for the file size to stabilise so we don't read a half-written wav.
+            // Piper closes the wav after the full write; one unchanged size check
+            // is enough to avoid reading a half-written file.
             let mut last: i64 = -1;
-            let mut stable = 0;
             let stability_deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < stability_deadline {
                 let size = fs::metadata(&file).map(|m| m.len() as i64).unwrap_or(-1);
-                if size == last && size > 0 {
-                    stable += 1;
-                    if stable >= 2 {
-                        break;
-                    }
-                } else {
-                    stable = 0;
+                if size > 0 && size == last {
+                    break;
                 }
                 last = size;
-                sleep(Duration::from_millis(20));
+                sleep(Duration::from_millis(10));
             }
             Some(file)
         }
@@ -335,10 +251,8 @@ let
 
     impl Worker {
         fn start() -> io::Result<Worker> {
-            let python = env::var("SAGE_PYTHON").expect("SAGE_PYTHON not set");
-            let script = env::var("SAGE_WORKER").expect("SAGE_WORKER not set");
-            let mut child = Command::new(python)
-                .arg(script)
+            let worker = env::var("SAGE_WORKER").expect("SAGE_WORKER not set");
+            let mut child = Command::new(worker)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
@@ -396,50 +310,36 @@ let
 
     // --------------------------------------------------------------- Pipeline --
 
-    fn generate_base_speech(piper: &mut Piper, text: &str, atempo: &str, out_wav: &Path) -> bool {
+    /// Synthesize with Piper at the target speed. No ffmpeg step: the worker
+    /// resamples Piper's 22.05 kHz wav to 16 kHz itself.
+    fn generate_base_speech(piper: &mut Piper, text: &str) -> Option<PathBuf> {
         let text = text.trim();
         if text.is_empty() {
-            return false;
+            return None;
         }
         let mut clean = text.to_string();
         if !clean.ends_with(['.', '!', '?']) {
             clean.push('.');
         }
 
-        let Some(raw) = piper.synth(&clean) else { return false };
-
-        let out = Command::new("ffmpeg")
-            .args(["-y", "-i"])
-            .arg(&raw)
-            .args(["-filter:a", atempo, "-ar", "16000", "-ac", "1"])
-            .arg(out_wav)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output();
-        match out {
-            Ok(o) if !o.status.success() => {
-                let err = String::from_utf8_lossy(&o.stderr);
-                let tail: String = err.chars().rev().take(500).collect::<Vec<_>>().into_iter().rev().collect();
-                eprintln!("[Piper Warning] ffmpeg failed: {}", tail);
-            }
-            Err(e) => eprintln!("[Piper Warning] could not run ffmpeg: {}", e),
-            _ => {}
+        let raw = piper.synth(&clean)?;
+        if fs::metadata(&raw).map(|m| m.len() > 100).unwrap_or(false) {
+            Some(raw)
+        } else {
+            let _ = fs::remove_file(&raw);
+            None
         }
-        let _ = fs::remove_file(&raw);
-
-        fs::metadata(out_wav).map(|m| m.len() > 100).unwrap_or(false)
     }
 
-    fn speak(text: &str, piper: &mut Piper, worker: &mut Worker, atempo: &str, play: bool, n: u64) {
+    fn speak(text: &str, piper: &mut Piper, worker: &mut Worker, play: bool, n: u64) {
         let tmp = PathBuf::from(format!("/tmp/sage_req_{}_{}", std::process::id(), n));
         if fs::create_dir_all(&tmp).is_err() {
             return;
         }
-        let base = tmp.join("base.wav");
         let sage = tmp.join("sage_output.wav");
 
         let t0 = Instant::now();
-        if generate_base_speech(piper, text, atempo, &base) {
+        if let Some(base) = generate_base_speech(piper, text) {
             let t1 = Instant::now();
             if worker.infer(&base, &sage) {
                 let t2 = Instant::now();
@@ -453,6 +353,7 @@ let
                     let _ = Command::new("pw-play").arg(&sage).status();
                 }
             }
+            let _ = fs::remove_file(&base);
         }
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -460,18 +361,18 @@ let
     fn main() {
         let piper_model = env::var("SAGE_PIPER_MODEL").expect("SAGE_PIPER_MODEL not set");
         let readspeed = env::var("SAGE_READSPEED").unwrap_or_else(|_| "+0%".into());
-        let atempo = atempo_filter(&readspeed);
+        let length_scale = length_scale_for(&readspeed);
 
         let _ = fs::remove_file(SOCKET_PATH);
         let listener = UnixListener::bind(SOCKET_PATH).expect("failed to bind socket");
 
-        eprintln!("Starting Sage daemon | Speed: {} ({})", readspeed, atempo);
+        eprintln!("Starting Sage daemon | Speed: {} (length_scale {})", readspeed, length_scale);
 
-        let mut piper = Piper::start(&piper_model).expect("failed to start piper");
+        let mut piper = Piper::start(&piper_model, &length_scale).expect("failed to start piper");
         let mut worker = Worker::start().expect("failed to start RVC worker");
 
         eprintln!("Pre-warming pipelines...");
-        speak("System ready.", &mut piper, &mut worker, &atempo, false, 0);
+        speak("System ready.", &mut piper, &mut worker, false, 0);
         eprintln!("Sage Voice Model pre-loaded! Ready for notifications!");
 
         let mut counter: u64 = 1;
@@ -494,7 +395,7 @@ let
             if text.is_empty() {
                 continue;
             }
-            speak(text, &mut piper, &mut worker, &atempo, true, counter);
+            speak(text, &mut piper, &mut worker, true, counter);
             counter += 1;
         }
     }
@@ -539,18 +440,19 @@ let
   };
 
   sage-daemon = pkgs.writeShellScriptBin "sage-daemon" ''
-    export PYTHONUNBUFFERED=1
     export PATH="${piperNative}/bin:${pkgs.curl}/bin:${pkgs.pipewire}/bin:${pkgs.ffmpeg}/bin:$PATH"
-    export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:${pkgs.zlib}/lib:$LD_LIBRARY_PATH"
+    # Optional GPU ONNX Runtime placed in ~/.local/share/sage-tts/ort/lib
+    # shadows the Nix CPU build (same SONAME).
+    export LD_LIBRARY_PATH="$HOME/.local/share/sage-tts/ort/lib:${onnxruntime}/lib:${pkgs.stdenv.cc.cc.lib}/lib:${pkgs.zlib}/lib:$LD_LIBRARY_PATH"
 
-    export SAGE_PYTHON="${pythonEnv}/bin/python3"
-    export SAGE_WORKER="${rvcWorkerScript}"
+    export SAGE_WORKER="${rvcWorker}/bin/sage-rvc-worker"
     export SAGE_ONNX_DIR="${onnxDir}"
+    export SAGE_ORT_PROVIDER="${ortProvider}"
+    export SAGE_ORT_THREADS="${toString ortThreads}"
     export SAGE_PIPER_MODEL="$HOME/.local/share/sage-tts/piper/en_US-amy-medium.onnx"
     export SAGE_READSPEED="${readspeed}"
 
-    # Uncomment to cap ONNX memory growth at some cost in speed:
-    # export SAGE_ORT_LEAN=1
+    export SAGE_ORT_LEAN="${ortLean}"
 
     exec ${sageRs}/bin/sage-daemon-rs "$@"
   '';

@@ -17,24 +17,26 @@ let
       [[ "$line" =~ ^#.*$ ]] && continue
       [[ -z "''${line// }" ]] && continue
 
-      APP_ID=$(echo "$line" | ${pkgs.gnugrep}/bin/grep -oP '(?:app/|/)?([0-9]+)' | head -n1 | ${pkgs.gnused}/bin/sed 's/[^0-9]//g')
-
-      if [ -z "$APP_ID" ]; then
+      if [[ "$line" =~ ([0-9]+) ]]; then
+        APP_ID="''${BASH_REMATCH[1]}"
+      else
         continue
       fi
 
       # Request both basic details (name) and price overview
       DATA=$(${pkgs.curl}/bin/curl -s "https://store.steampowered.com/api/appdetails?appids=$APP_ID&cc=us&filters=basic,price_overview")
-      
-      SUCCESS=$(echo "$DATA" | ${pkgs.jq}/bin/jq -r ".\"$APP_ID\".success // false")
+
+      # One jq pass for success, name, discount and price.
+      IFS=$'\t' read -r SUCCESS GAME_NAME DISCOUNT FINAL_PRICE < <(printf '%s' "$DATA" | ${pkgs.jq}/bin/jq -r --arg id "$APP_ID" '
+        .[$id] as $d |
+        [ ($d.success // false),
+          ($d.data.name // ("App " + $id)),
+          ($d.data.price_overview.discount_percent // 0),
+          ($d.data.price_overview.final_formatted // "Free") ] | @tsv')
+
       if [ "$SUCCESS" != "true" ]; then
         continue
       fi
-
-      # Extract the real game title!
-      GAME_NAME=$(echo "$DATA" | ${pkgs.jq}/bin/jq -r ".\"$APP_ID\".data.name // \"App $APP_ID\"")
-      DISCOUNT=$(echo "$DATA" | ${pkgs.jq}/bin/jq -r ".\"$APP_ID\".data.price_overview.discount_percent // 0")
-      FINAL_PRICE=$(echo "$DATA" | ${pkgs.jq}/bin/jq -r ".\"$APP_ID\".data.price_overview.final_formatted // \"Free\"")
 
       if [ "$DISCOUNT" -ge "${toString cfg.discountThreshold}" ]; then
         ${pkgs.libnotify}/bin/notify-send -u critical \

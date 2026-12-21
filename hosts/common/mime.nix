@@ -2,7 +2,7 @@
 
 let
   apps = {
-    browser     = pkgs.chromium;
+    browser     = pkgs.ungoogled-chromium;
     editor      = pkgs.kdePackages.kate;
     fileManager = pkgs.nemo;
     imageViewer = pkgs.qview;

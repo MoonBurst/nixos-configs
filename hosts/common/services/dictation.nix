@@ -61,13 +61,8 @@ let
     rm -f "$AUDIO_FILE"
     ${pkgs.libnotify}/bin/notify-send -a "Dictation" -i media-record -t 30000 "🔴 Recording Voice..." "Speak now... press SUPER+v to finish."
 
-    if command -v pw-record >/dev/null 2>&1; then
-      pw-record --rate 16000 --channels 1 --format s16 "$AUDIO_FILE" &
-      REC_PID=$!
-    else
-      ${pkgs.ffmpeg-headless}/bin/ffmpeg -nostdin -y -f pulse -i default -t 30 -ar 16000 -ac 1 "$AUDIO_FILE" -loglevel quiet &
-      REC_PID=$!
-    fi
+    ${pkgs.pipewire}/bin/pw-record --rate 16000 --channels 1 --format s16 "$AUDIO_FILE" &
+    REC_PID=$!
 
     echo "$REC_PID" > "$PID_FILE"
   '';
@@ -76,7 +71,6 @@ in
   environment.systemPackages = [
     dictateScript
     pkgs.whisper-cpp
-    pkgs.ffmpeg-headless
     pkgs.wtype
     pkgs.wl-clipboard
     pkgs.libnotify
