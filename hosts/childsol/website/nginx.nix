@@ -229,6 +229,18 @@ in
         return 301 /.well-known/security.txt;
       '';
 
+      # Continuwuity advertises OAuth account management here. Sable then
+      # sends device sign-out and password changes to a web page instead of
+      # using its own account screens. Hide the metadata so Sable uses the
+      # in-app Matrix password flows on both the web app and the desktop app.
+      "= /_matrix/client/v1/auth_metadata" = {
+        extraConfig = ''
+          default_type application/json;
+          add_header Access-Control-Allow-Origin * always;
+          return 404 '{"errcode":"M_UNRECOGNIZED","error":"OAuth account management is disabled."}';
+        '';
+      };
+
       # Strip SSO from login endpoint
       "~* ^/_matrix/client/(v3|r0)/login$" = {
         proxyPass = "http://127.0.0.1:6167";
