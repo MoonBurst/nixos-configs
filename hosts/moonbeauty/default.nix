@@ -15,6 +15,7 @@
     # website modules but gates them until the failover marker exists.
     ../childsol/website/website-standby.nix
     ./share-approver.nix
+    ./sync-childsol.nix
     ./corectrl.nix
     ./sway-capture-patch.nix
   #  ./ai.nix
@@ -56,7 +57,19 @@
       SDL2
       libGL
       libX11
+      libXext
+      libXcursor
+      libXi
+      libXrandr
+      libXfixes
+      libXrender
+      libxcb
+      libxkbcommon
+      wayland
+      libdecor
+      libpulseaudio
       alsa-lib
+      vulkan-loader
     ];
   };
 

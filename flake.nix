@@ -49,6 +49,13 @@
 
     llm-agents.url = "github:numtide/llm-agents.nix";
 
+    # Squadala! co-op launcher (self-updating release kit, builds from your own
+    # .nup). Source of the flake is ~/projects/squadala.
+    squadala = {
+      url = "path:/home/moonburst/projects/squadala";
+      inputs.nixpkgs.follows = "nixpkgs-unstable";
+    };
+
 
   };
 

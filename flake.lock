@@ -704,6 +704,7 @@
         "nur": "nur",
         "sable": "sable",
         "sops-nix": "sops-nix",
+        "squadala": "squadala",
         "stylix": "stylix",
         "tumblr-dms": "tumblr-dms"
       }
@@ -744,6 +745,40 @@
       "original": {
         "owner": "Mic92",
         "repo": "sops-nix",
+        "type": "github"
+      }
+    },
+    "squadala": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs-unstable"
+        ],
+        "squadala": "squadala_2"
+      },
+      "locked": {
+        "lastModified": 1797820728,
+        "narHash": "sha256-3+dcp7YZQWm9/8sb9SY/yrTCBtQtSWSQoB3nPPSVb0o=",
+        "path": "/home/moonburst/projects/squadala",
+        "type": "path"
+      },
+      "original": {
+        "path": "/home/moonburst/projects/squadala",
+        "type": "path"
+      }
+    },
+    "squadala_2": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797812485,
+        "narHash": "sha256-RsBDjEhcm1gjTwXKbQRgQDWwVrMsCVjw5e9DAWxiuLY=",
+        "owner": "daurosk",
+        "repo": "oot-remake-multiplayer",
+        "rev": "b07b700c81221bc34e86a477d22c56ff78525ba4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "daurosk",
+        "repo": "oot-remake-multiplayer",
         "type": "github"
       }
     },

@@ -79,6 +79,30 @@
         sudo nixos-rebuild switch --flake "$FLAKE_PATH#$HOSTNAME" --log-format bar-with-logs --quiet --option warn-dirty false
       }
 
+      # Rebuild moonbeauty, push the flake to GitHub, then have childsol pull
+      # it and rebuild. Pass --update to run `nix flake update` first.
+      update-all() {
+        if [ "$(hostname)" != "moonbeauty" ]; then
+          echo "update-all: run this on moonbeauty."
+          return 1
+        fi
+        cd "$HOME/nix" || return 1
+        if [ "''${1:-}" = "--update" ]; then
+          nix flake update || return 1
+        fi
+        # Nix flakes ignore untracked files, so stage everything first.
+        git add -A || return 1
+        nupdate || return 1
+        echo "Committing and pushing flake to GitHub..."
+        git add -A || return 1
+        if ! git diff --cached --quiet; then
+          git commit -m "Update from moonbeauty $(date -Iseconds)" || return 1
+        fi
+        local branch="$(git branch --show-current)"
+        git push origin HEAD || return 1
+        sudo update-childsol "$branch"
+      }
+
       quarter() {
         local filename="$1"
         magick "$filename" -crop 50%x50% +adjoin "''${filename%.*}_%d.''${filename##*.}"

@@ -64,14 +64,14 @@ let
     }
 
     /* Login Card */
-    #root > div, form, .login-form, [class*="AuthCard"], [class*="loginCard"] {
+    .login-form, .auth-card-surface, .auth-card-surface.login-form, [class*="AuthCard"], [class*="loginCard"] {
       background-color: #12131c !important;
       border-radius: 8px !important;
       color: #F7F700 !important;
     }
 
-    /* Box Shadow on Main Form Card */
-    form, [class*="AuthCard"] {
+    /* Box Shadow on the login card only; keep other Sable forms untouched */
+    .auth-card-surface.login-form, [class*="AuthCard"] {
       box-shadow: 0 0 0 5px #003399 !important;
       padding: 2rem !important;
     }
@@ -147,103 +147,9 @@ let
     }
   '';
 
-  # Auth-page polish, kept out of the inline sub_filter body so nginx quoting
-  # stays sane and the script can be read on its own.
-  customSableJs = pkgs.writeText "custom-sable.js" ''
-    (function () {
-      "use strict";
-      if (window.__moonburstTheme) return;
-      window.__moonburstTheme = true;
-
-      var PORTAL = "https://moonburst.net/register";
-      var AUTH_UI = "form, [class*='AuthCard'], [class*='loginCard'], [class*='Login'], [class*='Register']";
-
-      function redirectAway() {
-        if (window.location.pathname.indexOf("/register") === 0) {
-          window.location.replace(PORTAL);
-          return true;
-        }
-        return false;
-      }
-
-      if (redirectAway()) return;
-
-      if (window.navigator && "serviceWorker" in navigator) {
-        navigator.serviceWorker.getRegistrations().then(function (regs) {
-          regs.forEach(function (reg) { reg.unregister(); });
-        });
-      }
-
-      function authScreen() {
-        return document.querySelector(AUTH_UI);
-      }
-
-      function hide(el) {
-        if (el && el.style.display !== "none") {
-          el.style.setProperty("display", "none", "important");
-        }
-      }
-
-      function sweep(root) {
-        var auth = authScreen();
-        if (!auth || !root.querySelectorAll) return;
-
-        auth.querySelectorAll("button, a, p, h4, div, span").forEach(function (el) {
-          if (el.childElementCount > 4) return;
-          var text = (el.textContent || "").trim();
-          if (!text || text.length > 60) return;
-          var drop =
-            text.indexOf("Single sign-on") !== -1 ||
-            text.indexOf("Could not register") !== -1 ||
-            text.indexOf("Continue with ") === 0 ||
-            text === "OR";
-          if (drop) hide(el.closest("button, a, div, section") || el);
-        });
-
-        if (!document.getElementById("moonburst-recovery")) {
-          var box = document.createElement("div");
-          box.id = "moonburst-recovery";
-          box.style.cssText = "text-align:center;margin-top:10px;";
-          var link = document.createElement("a");
-          link.href = PORTAL + "?tab=recovery";
-          link.style.cssText = "color:#FABD2F;font-size:13px;text-decoration:none;";
-          link.textContent = "Forgot Password? Recover Account";
-          box.appendChild(link);
-          auth.parentNode.appendChild(box);
-        }
-      }
-
-      var scheduled = false;
-      function schedule() {
-        if (scheduled) return;
-        scheduled = true;
-        window.requestAnimationFrame(function () {
-          scheduled = false;
-          sweep(document);
-        });
-      }
-
-      new MutationObserver(schedule).observe(document.documentElement, {
-        childList: true,
-        subtree: true
-      });
-      schedule();
-
-      window.addEventListener("popstate", function () {
-        redirectAway();
-        schedule();
-      });
-      ["pushState", "replaceState"].forEach(function (name) {
-        var original = history[name];
-        history[name] = function () {
-          var out = original.apply(this, arguments);
-          redirectAway();
-          schedule();
-          return out;
-        };
-      });
-    })();
-  '';
+  # Shared with the patched sable-desktop package on moonbeauty. It adds the
+  # in-app email-code recovery and recovery-email dialogs.
+  customSableJs = pkgs.writeText "custom-sable.js" (builtins.readFile ../../common/custom-sable.js);
 
 in
 {
@@ -503,7 +409,7 @@ in
           proxy_hide_header Content-Security-Policy;
           proxy_set_header Accept-Encoding "";
           sub_filter_once off;
-                      sub_filter '</head>' '<link rel="stylesheet" href="/custom-sable.css?v=2026_moonburst"><script src="/custom-sable.js?v=20261212"></script></head>';
+                      sub_filter '</head>' '<link rel="stylesheet" href="/custom-sable.css?v=2026_moonburst"><script src="/custom-sable.js?v=20261221"></script></head>';
           '';
         proxyWebsockets = true;
       };

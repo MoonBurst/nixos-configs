@@ -8,35 +8,61 @@ import os
 import json
 import sqlite3
 import secrets
+import smtplib
+import ssl
 import threading
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
+from email.message import EmailMessage
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 ABS_DB = "/var/lib/audiobookshelf/config/absdatabase.sqlite"
 EMAILS_FILE = "/var/lib/continuwuity/user_recovery_emails.json"
+SMTP_URI_FILE = "/var/lib/continuwuity/smtp-uri"
+DOUBLE_PUPPET_SECRET_FILE = "/run/secrets/matrix_double_puppet_secret"
 
 # The homeserver owns passwords and email addresses. The portal never touches
 # the database: registration links the address as a verified third-party ID
-# and resets run through continuwuity's own email flow.
+# and resets run through continuwuity's own email flow. Sable's in-app code
+# flow asks the homeserver's admin room to change the address or password
+# after the portal proves the user owns the account.
 MATRIX = "http://127.0.0.1:6167/_matrix/client/v3"
 SERVER_NAME = "moonburst.net"
+ADMIN_USER = "@moonburst:" + SERVER_NAME
+ADMIN_ROOM_ALIAS = "#admins:" + SERVER_NAME
+ADMIN_BOT = "@conduit:" + SERVER_NAME
 
 RECOVERY_COOLDOWN = 60
 LINK_COOLDOWN = 60
+CODE_COOLDOWN = 60
 RECOVERY_TTL = 3600
 PENDING_TTL = 3600
+CODE_TTL = 600
+MAX_CODE_ATTEMPTS = 5
 MAX_BODY_BYTES = 16 * 1024
 MAX_PENDING = 200
 EMAILS_LOCK = threading.Lock()
 PENDING_LOCK = threading.Lock()
+CODE_LOCK = threading.Lock()
+ADMIN_COMMAND_LOCK = threading.Lock()
 # Registration email verification, keyed by an opaque id handed to the page.
 LINK_PENDING = {}
 # Password reset sessions, keyed by username.
 RESET_PENDING = {}
 # Last self-service email-link request per username, for the cooldown.
 LINK_REQUESTS = {}
+# Email-code sessions for Sable, keyed by (purpose, username).
+CODE_PENDING = {}
+ADMIN_ROOM_CACHE = {"id": ""}
+# Origins allowed to call the code endpoints from Sable (web and desktop).
+CORS_ORIGINS = {
+    "https://matrix.moonburst.net",
+    "https://moonburst.net",
+    "https://register.moonburst.net",
+    "sable-app://app",
+}
 
 def matrix_call(path, payload, token=None, timeout=15):
     req = urllib.request.Request(
@@ -44,6 +70,17 @@ def matrix_call(path, payload, token=None, timeout=15):
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read().decode("utf-8")
+        return json.loads(body) if body else {}
+
+def matrix_request(method, path, payload=None, token=None, timeout=15):
+    data_payload = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(MATRIX + path, data=data_payload, method=method)
+    if payload is not None:
+        req.add_header("Content-Type", "application/json")
     if token:
         req.add_header("Authorization", "Bearer " + token)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -179,6 +216,170 @@ def request_password_reset(email):
     if not sid:
         raise RuntimeError("homeserver did not return a session id")
     return sid, client_secret
+
+def normalize_username(raw):
+    value = str(raw or "").strip()
+    if value.startswith("@"):
+        value = value[1:]
+    if ":" in value:
+        value, _, domain = value.partition(":")
+        if domain != SERVER_NAME:
+            return ""
+    if not value or any(c.isspace() for c in value) or value.startswith("#"):
+        return ""
+    return value
+
+def admin_user_id(username):
+    return "@" + username + ":" + SERVER_NAME
+
+def admin_access_token():
+    with open(DOUBLE_PUPPET_SECRET_FILE, "r") as f:
+        return f.read().strip()
+
+def admin_room_id(token):
+    if ADMIN_ROOM_CACHE["id"]:
+        return ADMIN_ROOM_CACHE["id"]
+    path = "/directory/room/" + urllib.parse.quote(ADMIN_ROOM_ALIAS, safe="")
+    data = matrix_request("GET", path)
+    room_id = data.get("room_id", "")
+    if not room_id:
+        raise RuntimeError("admin room not found")
+    ADMIN_ROOM_CACHE["id"] = room_id
+    return room_id
+
+def admin_command(command):
+    # Send the command as the server admin through the double-puppet appservice,
+    # then read the admin bot reply in the same admin room.
+    with ADMIN_COMMAND_LOCK:
+        token = admin_access_token()
+        room = admin_room_id(token)
+        room_q = urllib.parse.quote(room, safe="")
+        user_q = urllib.parse.quote(ADMIN_USER, safe="")
+        txn = secrets.token_hex(12)
+        sent = matrix_request(
+            "PUT",
+            "/rooms/" + room_q + "/send/m.room.message/" + txn + "?user_id=" + user_q,
+            {"msgtype": "m.text", "body": command},
+            token=token,
+        )
+        sent_id = sent.get("event_id", "")
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            time.sleep(0.35)
+            query = urllib.parse.urlencode({"dir": "b", "limit": "20", "user_id": ADMIN_USER})
+            data = matrix_request("GET", "/rooms/" + room_q + "/messages?" + query, token=token)
+            for event in data.get("chunk") or []:
+                if sent_id and event.get("event_id") == sent_id:
+                    break
+                if event.get("sender") != ADMIN_BOT:
+                    continue
+                body = str((event.get("content") or {}).get("body") or "")
+                if not body:
+                    continue
+                if "Command failed" in body:
+                    raise RuntimeError(body)
+                return body
+        raise RuntimeError("admin command returned no reply")
+
+def get_account_email(username):
+    try:
+        body = admin_command("!admin users get-email " + admin_user_id(username))
+        marker = "has the associated email address "
+        if marker in body:
+            return body.split(marker, 1)[1].strip().rstrip(".").strip()
+        if "has no associated email address" in body:
+            return None
+    except Exception as e:
+        print("Admin get-email failed:", e, flush=True)
+    return get_user_email(username)
+
+def random_code():
+    return "%06d" % secrets.randbelow(1000000)
+
+def send_code_email(to_addr, code, purpose):
+    try:
+        with open(SMTP_URI_FILE, "r") as f:
+            uri = f.read().strip()
+        parsed = urllib.parse.urlsplit(uri)
+        host = parsed.hostname
+        port = parsed.port or 465
+        sender = urllib.parse.unquote(parsed.username or "")
+        password = urllib.parse.unquote(parsed.password or "")
+        if parsed.scheme != "smtps" or not host or not sender or not password:
+            print("SMTP is not configured for code email", flush=True)
+            return False
+        if purpose == "recovery":
+            action = "reset the password for your Moon Burst Matrix account"
+        else:
+            action = "add this address as the recovery email for your Moon Burst Matrix account"
+        msg = EmailMessage()
+        msg["From"] = sender
+        msg["To"] = to_addr
+        msg["Subject"] = "Your Moon Burst verification code"
+        msg.set_content(
+            "Use this code to " + action + ": " + code + "\n\n"
+            "This code expires in 10 minutes. If you did not request it, ignore this message.\n"
+        )
+        context = ssl.create_default_context()
+        with smtplib.SMTP_SSL(host, port, timeout=15, context=context) as smtp:
+            smtp.login(sender, password)
+            smtp.send_message(msg)
+        return True
+    except Exception as e:
+        print("Error sending code email:", e, flush=True)
+        return False
+
+def create_code(purpose, username, email, extra=None):
+    key = (purpose, username.lower())
+    now = time.time()
+    with CODE_LOCK:
+        for k in [k for k, v in CODE_PENDING.items() if v["expires"] < now]:
+            CODE_PENDING.pop(k, None)
+        existing = CODE_PENDING.get(key)
+        if existing and now - existing["sent"] < CODE_COOLDOWN:
+            return None, "Please wait a minute before requesting another code."
+        while len(CODE_PENDING) >= MAX_PENDING:
+            CODE_PENDING.pop(next(iter(CODE_PENDING)))
+        code = random_code()
+        record = {
+            "code": code,
+            "email": email,
+            "expires": now + CODE_TTL,
+            "sent": now,
+            "attempts": 0,
+        }
+        if extra:
+            record.update(extra)
+        CODE_PENDING[key] = record
+        return code, None
+
+def clear_code(purpose, username):
+    with CODE_LOCK:
+        CODE_PENDING.pop((purpose, username.lower()), None)
+
+def verify_code(purpose, username, code):
+    key = (purpose, username.lower())
+    now = time.time()
+    with CODE_LOCK:
+        record = CODE_PENDING.get(key)
+        if not record or record["expires"] < now:
+            CODE_PENDING.pop(key, None)
+            return None, "That code expired. Request a new code."
+        record["attempts"] += 1
+        if record["attempts"] > MAX_CODE_ATTEMPTS:
+            CODE_PENDING.pop(key, None)
+            return None, "Too many wrong codes. Request a new code."
+        if not secrets.compare_digest(str(record["code"]), str(code or "").strip()):
+            return None, "That code is not correct."
+        CODE_PENDING.pop(key, None)
+        return record, None
+
+def valid_email(address):
+    value = str(address or "").strip()
+    if not value or any(c.isspace() for c in value) or value.count("@") != 1:
+        return False
+    local, domain = value.split("@", 1)
+    return bool(local and domain and "." in domain)
 
 def get_audiobookshelf_token():
     try:
@@ -751,9 +952,24 @@ class RegisterHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+    def _cors(self):
+        origin = self.headers.get("Origin", "")
+        if origin in CORS_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _json(self, status, payload):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
+        self._cors()
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -772,6 +988,123 @@ class RegisterHandler(BaseHTTPRequestHandler):
             req_data = json.loads(post_body) if post_body else {}
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._json(400, {"success": False, "error": "Invalid JSON body."})
+            return
+
+        # In-app code flow used by Sable (web and desktop).
+        if self.path.endswith("/code/recovery/request"):
+            username = normalize_username(req_data.get("username", ""))
+            generic = {"success": True, "message": "If that account has a recovery email, a code has been sent to it."}
+            if not username:
+                self._json(200, generic)
+                return
+            email = get_account_email(username)
+            if not email:
+                self._json(200, generic)
+                return
+            code, err = create_code("recovery", username, email)
+            if err:
+                self._json(429, {"success": False, "error": err})
+                return
+            if not send_code_email(email, code, "recovery"):
+                clear_code("recovery", username)
+                self._json(500, {"success": False, "error": "Could not send the email. Please try again later."})
+                return
+            self._json(200, {"success": True, "message": "Code sent to " + mask_email(email) + "."})
+            return
+
+        if self.path.endswith("/code/recovery/complete"):
+            username = normalize_username(req_data.get("username", ""))
+            code = str(req_data.get("code", "")).strip()
+            new_password = req_data.get("new_password", "")
+            if not username:
+                self._json(400, {"success": False, "error": "Enter your Matrix username."})
+                return
+            if len(new_password) < 8:
+                self._json(400, {"success": False, "error": "Please use at least 8 characters."})
+                return
+            if any(c.isspace() for c in new_password):
+                self._json(400, {"success": False, "error": "Please use a password without spaces."})
+                return
+            record, err = verify_code("recovery", username, code)
+            if err:
+                self._json(400, {"success": False, "error": err})
+                return
+            try:
+                admin_command("!admin users reset-password " + admin_user_id(username) + " " + new_password)
+            except Exception as e:
+                print("Admin password reset failed:", e, flush=True)
+                self._json(500, {"success": False, "error": "Could not reset the password. Please try again later."})
+                return
+            if not reset_audiobookshelf_password(username, new_password):
+                print("Warning: Audiobookshelf password reset failed for " + username, flush=True)
+            self._json(200, {"success": True, "message": "Password reset. You can now sign in."})
+            return
+
+        if self.path.endswith("/code/email/request"):
+            username = normalize_username(req_data.get("username", ""))
+            password = req_data.get("password", "")
+            email = str(req_data.get("email", "")).strip()
+            if not username or not password:
+                self._json(400, {"success": False, "error": "Enter your username and password."})
+                return
+            if not valid_email(email) or any(c in email for c in "\r\n <>,;\""):
+                self._json(400, {"success": False, "error": "Please enter a valid email address."})
+                return
+            try:
+                access_token = matrix_login(username, password)
+            except urllib.error.HTTPError as e:
+                code = matrix_errcode(e)
+                if e.code in (401, 403) or code in ("M_FORBIDDEN", "M_UNAUTHORIZED", "M_USER_DEACTIVATED"):
+                    self._json(401, {"success": False, "error": "That username or password is not correct."})
+                else:
+                    print("Portal login failed:", e.code, code, flush=True)
+                    self._json(500, {"success": False, "error": "Could not reach the homeserver."})
+                return
+            except Exception as e:
+                print("Portal login error:", e, flush=True)
+                self._json(500, {"success": False, "error": "Could not reach the homeserver."})
+                return
+            try:
+                matrix_call("/logout", {}, token=access_token)
+            except Exception:
+                pass
+            code, err = create_code("email", username, email)
+            if err:
+                self._json(429, {"success": False, "error": err})
+                return
+            if not send_code_email(email, code, "email"):
+                clear_code("email", username)
+                self._json(500, {"success": False, "error": "Could not send the email. Please try again later."})
+                return
+            self._json(200, {
+                "success": True,
+                "masked_email": mask_email(email),
+                "message": "Code sent to " + mask_email(email) + ".",
+            })
+            return
+
+        if self.path.endswith("/code/email/complete"):
+            username = normalize_username(req_data.get("username", ""))
+            email = str(req_data.get("email", "")).strip()
+            code = str(req_data.get("code", "")).strip()
+            if not username or not valid_email(email):
+                self._json(400, {"success": False, "error": "Enter a valid email address."})
+                return
+            record, err = verify_code("email", username, code)
+            if err:
+                self._json(400, {"success": False, "error": err})
+                return
+            if (record.get("email") or "").lower() != email.lower():
+                self._json(400, {"success": False, "error": "That email does not match the code request."})
+                return
+            try:
+                admin_command("!admin users change-email " + admin_user_id(username) + " " + email)
+            except Exception as e:
+                print("Admin email change failed:", e, flush=True)
+                self._json(500, {"success": False, "error": "Could not save the recovery email. Please try again later."})
+                return
+            save_user_email(username, email)
+            self._json(200, {"success": True, "email": email, "message": "Recovery email saved."})
             return
 
         # 1. Recovery: ask continuwuity to email its own reset link

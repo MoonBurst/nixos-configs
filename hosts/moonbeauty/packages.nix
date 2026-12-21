@@ -30,6 +30,26 @@ let
     }} -C $out --strip-components=1
   '';
 
+  # Sable desktop has no add-email UI and its recovery flow opens a browser.
+  # Inject the same in-app recovery/email script used by the web Sable vhost
+  # into the static dist files; app.asar and Electron stay unchanged.
+  customSableJs = pkgs.writeText "custom-sable.js" (builtins.readFile ../common/custom-sable.js);
+  sableDesktopBase = inputs.sable.packages.${pkgs.stdenv.hostPlatform.system}.sable-desktop;
+  sableDesktop = pkgs.runCommand "sable-desktop-moonburst" { } ''
+    mkdir -p $out/bin $out/share
+    cp -a ${sableDesktopBase}/share/. $out/share/
+    cp -a ${sableDesktopBase}/bin/sable $out/bin/sable
+    chmod -R u+w $out/share $out/bin
+    cp ${customSableJs} $out/share/sable/dist/custom-sable.js
+    for f in $out/share/sable/dist/*.html; do
+      ${pkgs.gnused}/bin/sed -i 's#</head>#<script src="/custom-sable.js?v=20261221"></script></head>#' "$f"
+    done
+    ${pkgs.gnused}/bin/sed -i "s#${sableDesktopBase}#$out#g" $out/bin/sable
+    if [ -d $out/share/applications ]; then
+      ${pkgs.gnused}/bin/sed -i "s#${sableDesktopBase}#$out#g" $out/share/applications/*.desktop
+    fi
+  '';
+
   # Code mods need funchook (fetches capstone over the network) and a downloaded
   # symgen binary, so they cannot build in the Nix sandbox. Turn them off.
   dusklight = inputs.dusklight.packages.${pkgs.stdenv.hostPlatform.system}.dusklight.overrideAttrs (old: {
@@ -62,9 +82,10 @@ in
     unstable.archipelago
     unstable.poptracker
     #unstable.quickshell
-    inputs.sable.packages.${pkgs.stdenv.hostPlatform.system}.sable-desktop
+    sableDesktop
     inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.freebuff
     inputs.luffy.packages.${pkgs.stdenv.hostPlatform.system}.luffy
+    inputs.squadala.packages.${pkgs.stdenv.hostPlatform.system}.squadala-launcher
     dusklight
 
     # --- Communication & Social ---
