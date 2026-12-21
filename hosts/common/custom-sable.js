@@ -131,7 +131,9 @@
       '</div>';
     overlay.querySelector("#mb-dialog-title").textContent = title;
     overlay.querySelector(".mb-body").innerHTML = bodyHtml;
-    document.body.appendChild(overlay);
+    var host = document.querySelector(".dialog-content-settings") ||
+      document.querySelector(".dialog-content") || document.body;
+    host.appendChild(overlay);
     activeOverlay = overlay;
     overlay.addEventListener("mousedown", function (event) {
       if (event.target === overlay) closeDialog();

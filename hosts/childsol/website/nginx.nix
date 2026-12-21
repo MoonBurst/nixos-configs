@@ -421,7 +421,7 @@ in
           proxy_hide_header Content-Security-Policy;
           proxy_set_header Accept-Encoding "";
           sub_filter_once off;
-                      sub_filter '</head>' '<link rel="stylesheet" href="/custom-sable.css?v=2026_moonburst"><script src="/custom-sable.js?v=20261221b"></script></head>';
+                      sub_filter '</head>' '<link rel="stylesheet" href="/custom-sable.css?v=2026_moonburst"><script src="/custom-sable.js?v=20261221c"></script></head>';
           '';
         proxyWebsockets = true;
       };
