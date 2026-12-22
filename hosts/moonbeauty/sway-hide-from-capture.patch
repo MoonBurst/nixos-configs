@@ -1,8 +1,8 @@
 diff --git a/include/sway/commands.h b/include/sway/commands.h
-index 389c382..b4c29bd 100644
+index 389c382..02b637c 100644
 --- a/include/sway/commands.h
 +++ b/include/sway/commands.h
-@@ -144,6 +144,7 @@ sway_cmd cmd_force_focus_wrapping;
+@@ -144,12 +144,14 @@ sway_cmd cmd_force_focus_wrapping;
  sway_cmd cmd_fullscreen;
  sway_cmd cmd_gaps;
  sway_cmd cmd_hide_edge_borders;
@@ -10,12 +10,19 @@ index 389c382..b4c29bd 100644
  sway_cmd cmd_include;
  sway_cmd cmd_inhibit_idle;
  sway_cmd cmd_input;
+ sway_cmd cmd_seat;
+ sway_cmd cmd_ipc;
+ sway_cmd cmd_kill;
++sway_cmd cmd_layer_hide_from_capture;
+ sway_cmd cmd_layout;
+ sway_cmd cmd_log_colors;
+ sway_cmd cmd_mark;
 diff --git a/include/sway/desktop/capture.h b/include/sway/desktop/capture.h
 new file mode 100644
-index 0000000..7aab06f
+index 0000000..cb6a5b2
 --- /dev/null
 +++ b/include/sway/desktop/capture.h
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,28 @@
 +#ifndef _SWAY_DESKTOP_CAPTURE_H
 +#define _SWAY_DESKTOP_CAPTURE_H
 +
@@ -23,6 +30,7 @@ index 0000000..7aab06f
 +#include <wlr/types/wlr_output.h>
 +
 +struct sway_output;
++struct sway_layer_surface;
 +
 +bool capture_output_create(struct sway_output *output);
 +void capture_output_destroy(struct sway_output *output);
@@ -35,6 +43,12 @@ index 0000000..7aab06f
 + */
 +bool output_render_for_capture(struct sway_output *output,
 +		struct wlr_output_state *state);
++
++/**
++ * Apply the `layer_hide_from_capture` rules to a newly created layer surface
++ * (bar, notification daemon, etc.) and its popups.
++ */
++void layer_capture_apply_rule(struct sway_layer_surface *layer);
 +
 +#endif
 diff --git a/include/sway/output.h b/include/sway/output.h
@@ -80,29 +94,58 @@ index 26148a9..63065f5 100644
  
  bool view_init(struct sway_view *view, enum sway_view_type type,
 diff --git a/sway/commands.c b/sway/commands.c
-index c2c12ee..56fe1c8 100644
+index c2c12ee..0341b65 100644
 --- a/sway/commands.c
 +++ b/sway/commands.c
-@@ -73,6 +73,7 @@ static const struct cmd_handler handlers[] = {
+@@ -73,7 +73,9 @@ static const struct cmd_handler handlers[] = {
  	{ "fullscreen", cmd_fullscreen },
  	{ "gaps", cmd_gaps },
  	{ "hide_edge_borders", cmd_hide_edge_borders },
 +	{ "hide_from_capture", cmd_hide_from_capture },
  	{ "input", cmd_input },
++	{ "layer_hide_from_capture", cmd_layer_hide_from_capture },
  	{ "mode", cmd_mode },
  	{ "mouse_warping", cmd_mouse_warping },
+ 	{ "new_float", cmd_new_float },
 diff --git a/sway/commands/hide_from_capture.c b/sway/commands/hide_from_capture.c
 new file mode 100644
-index 0000000..8aa544e
+index 0000000..39b411c
 --- /dev/null
 +++ b/sway/commands/hide_from_capture.c
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,172 @@
++#define PCRE2_CODE_UNIT_WIDTH 8
++#include <pcre2.h>
++#include <stdlib.h>
 +#include <string.h>
 +#include <strings.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_scene.h>
 +#include "sway/commands.h"
 +#include "sway/config.h"
++#include "sway/desktop/capture.h"
++#include "sway/layers.h"
++#include "sway/output.h"
 +#include "sway/tree/container.h"
++#include "sway/tree/root.h"
 +#include "sway/tree/view.h"
++
++static bool parse_hidden(const char *value, bool *hidden) {
++	if (strcasecmp(value, "on") == 0 ||
++			strcasecmp(value, "yes") == 0 ||
++			strcasecmp(value, "true") == 0 ||
++			strcasecmp(value, "enable") == 0) {
++		*hidden = true;
++		return true;
++	}
++	if (strcasecmp(value, "off") == 0 ||
++			strcasecmp(value, "no") == 0 ||
++			strcasecmp(value, "false") == 0 ||
++			strcasecmp(value, "disable") == 0) {
++		*hidden = false;
++		return true;
++	}
++	return false;
++}
 +
 +struct cmd_results *cmd_hide_from_capture(int argc, char **argv) {
 +	struct cmd_results *error = NULL;
@@ -117,24 +160,129 @@ index 0000000..8aa544e
 +	}
 +
 +	bool hidden;
-+	if (strcasecmp(argv[0], "on") == 0 ||
-+			strcasecmp(argv[0], "yes") == 0 ||
-+			strcasecmp(argv[0], "true") == 0 ||
-+			strcasecmp(argv[0], "enable") == 0) {
-+		hidden = true;
-+	} else if (strcasecmp(argv[0], "off") == 0 ||
-+			strcasecmp(argv[0], "no") == 0 ||
-+			strcasecmp(argv[0], "false") == 0 ||
-+			strcasecmp(argv[0], "disable") == 0) {
-+		hidden = false;
-+	} else if (strcasecmp(argv[0], "toggle") == 0) {
++	if (strcasecmp(argv[0], "toggle") == 0) {
 +		hidden = !con->view->hidden_from_capture;
-+	} else {
++	} else if (!parse_hidden(argv[0], &hidden)) {
 +		return cmd_results_new(CMD_INVALID,
 +				"Expected `hide_from_capture on|off|toggle`");
 +	}
 +
 +	view_set_hidden_from_capture(con->view, hidden);
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct layer_capture_rule {
++	char *pattern;
++	pcre2_code *regex;
++	bool hidden;
++	struct wl_list link; // layer_capture_rules
++};
++
++static struct wl_list layer_capture_rules;
++static bool layer_capture_rules_ready = false;
++
++static bool layer_capture_match(const struct layer_capture_rule *rule,
++		const char *namespace) {
++	if (namespace == NULL) {
++		return false;
++	}
++	pcre2_match_data *match_data =
++		pcre2_match_data_create_from_pattern(rule->regex, NULL);
++	if (match_data == NULL) {
++		return false;
++	}
++	int result = pcre2_match(rule->regex, (PCRE2_SPTR)namespace,
++		strlen(namespace), 0, 0, match_data, NULL);
++	pcre2_match_data_free(match_data);
++	return result >= 0;
++}
++
++static void layer_capture_set(struct sway_layer_surface *layer, bool hidden) {
++	wlr_scene_node_set_hidden_from_capture(&layer->tree->node, hidden);
++	if (layer->popups != NULL) {
++		wlr_scene_node_set_hidden_from_capture(&layer->popups->node, hidden);
++	}
++}
++
++void layer_capture_apply_rule(struct sway_layer_surface *layer) {
++	if (!layer_capture_rules_ready || layer->layer_surface == NULL) {
++		return;
++	}
++	struct layer_capture_rule *rule;
++	wl_list_for_each(rule, &layer_capture_rules, link) {
++		if (layer_capture_match(rule, layer->layer_surface->namespace)) {
++			layer_capture_set(layer, rule->hidden);
++		}
++	}
++}
++
++struct cmd_results *cmd_layer_hide_from_capture(int argc, char **argv) {
++	struct cmd_results *error = NULL;
++	if ((error = checkarg(argc, "layer_hide_from_capture",
++			EXPECTED_EQUAL_TO, 2))) {
++		return error;
++	}
++
++	bool hidden;
++	if (!parse_hidden(argv[1], &hidden)) {
++		return cmd_results_new(CMD_INVALID,
++				"Expected `layer_hide_from_capture <namespace-regex> on|off`");
++	}
++
++	int errorcode;
++	PCRE2_SIZE erroffset;
++	pcre2_code *regex = pcre2_compile((PCRE2_SPTR)argv[0],
++		PCRE2_ZERO_TERMINATED, PCRE2_UTF | PCRE2_UCP,
++		&errorcode, &erroffset, NULL);
++	if (regex == NULL) {
++		PCRE2_UCHAR buffer[256];
++		pcre2_get_error_message(errorcode, buffer, sizeof(buffer));
++		return cmd_results_new(CMD_INVALID,
++				"Invalid namespace regex '%s' at offset %zu: %s",
++				argv[0], (size_t)erroffset, (char *)buffer);
++	}
++
++	if (!layer_capture_rules_ready) {
++		wl_list_init(&layer_capture_rules);
++		layer_capture_rules_ready = true;
++	}
++
++	struct layer_capture_rule *rule = NULL;
++	struct layer_capture_rule *it;
++	wl_list_for_each(it, &layer_capture_rules, link) {
++		if (strcmp(it->pattern, argv[0]) == 0) {
++			rule = it;
++			break;
++		}
++	}
++	if (rule != NULL) {
++		pcre2_code_free(rule->regex);
++		rule->regex = regex;
++		rule->hidden = hidden;
++	} else {
++		rule = calloc(1, sizeof(*rule));
++		if (rule == NULL) {
++			pcre2_code_free(regex);
++			return cmd_results_new(CMD_FAILURE, "Out of memory");
++		}
++		rule->pattern = strdup(argv[0]);
++		rule->regex = regex;
++		rule->hidden = hidden;
++		wl_list_insert(layer_capture_rules.prev, &rule->link);
++	}
++
++	// Apply the rule to layer surfaces that already exist.
++	for (int i = 0; i < root->outputs->length; ++i) {
++		struct sway_output *output = root->outputs->items[i];
++		struct sway_layer_surface *layer;
++		wl_list_for_each(layer, &output->layer_surfaces, link) {
++			if (layer->layer_surface != NULL &&
++					layer_capture_match(rule, layer->layer_surface->namespace)) {
++				layer_capture_set(layer, hidden);
++			}
++		}
++	}
++
 +	return cmd_results_new(CMD_SUCCESS, NULL);
 +}
 diff --git a/sway/desktop/capture.c b/sway/desktop/capture.c
@@ -348,6 +496,29 @@ index 0000000..d825427
 +
 +	return true;
 +}
+diff --git a/sway/desktop/layer_shell.c b/sway/desktop/layer_shell.c
+index c8f4859..421d0fe 100644
+--- a/sway/desktop/layer_shell.c
++++ b/sway/desktop/layer_shell.c
+@@ -10,6 +10,7 @@
+ #include <wlr/types/wlr_xdg_shell.h>
+ #include "log.h"
+ #include "sway/scene_descriptor.h"
++#include "sway/desktop/capture.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+@@ -477,6 +478,10 @@ void handle_layer_shell_surface(struct wl_listener *listener, void *data) {
+ 	surface->output = output;
+ 	wl_list_insert(&output->layer_surfaces, &surface->link);
+ 
++	// Hide this layer surface from capture clients if a
++	// `layer_hide_from_capture` rule matches its namespace.
++	layer_capture_apply_rule(surface);
++
+ 	// now that the surface's output is known, we can advertise its scale
+ 	wlr_fractional_scale_v1_notify_scale(surface->layer_surface->surface,
+ 		layer_surface->output->scale);
 diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 index 12dc9cc..0b4a96e 100644
 --- a/sway/desktop/output.c
@@ -487,10 +658,10 @@ index 8fe79c0..84c9f21 100644
  
  	wlr_allocator_destroy(old_allocator);
 diff --git a/sway/sway.5.scd b/sway/sway.5.scd
-index 952d243..c7756a6 100644
+index 952d243..029a9f8 100644
 --- a/sway/sway.5.scd
 +++ b/sway/sway.5.scd
-@@ -795,6 +795,16 @@ The default colors are:
+@@ -795,6 +795,26 @@ The default colors are:
  	options are equivalent to setting _smart_borders_ smart|no_gaps and
  	_hide_edge_borders_ none.
  
@@ -503,6 +674,16 @@ index 952d243..c7756a6 100644
 +	This command can be used with criteria, for example:
 +	for_window [app_id="discord"] hide_from_capture on
 +	or swaymsg '[app_id="discord"] hide_from_capture toggle'.
++
++*layer_hide_from_capture* <namespace-regex> on|off
++	Marks layer shell surfaces (bars, notification daemons, overlays) whose
++	namespace matches the regular expression as hidden from screen capture
++	clients. Matching surfaces stay visible on the screen but are omitted from
++	captured frames. The rule applies to surfaces that already exist and to
++	surfaces created later.
++
++	For example:
++	layer_hide_from_capture ^mbs-notif-surface$ on
 +
  *input* <input_device> <input-subcommands...>
  	For details on input subcommands, see *sway-input*(5).

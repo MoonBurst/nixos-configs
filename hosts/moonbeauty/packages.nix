@@ -72,6 +72,16 @@ let
     '';
   });
 
+  # Squadala! is the only launcher for Ocarina of Time here: the co-op kit
+  # with the randomizer mod. Wrap it so the kit never writes its own menu
+  # entries (such as "Squadala Local Co-op"), and the menu entry below is
+  # the one place that starts it.
+  squadalaBase = inputs.squadala.packages.${pkgs.stdenv.hostPlatform.system}.squadala-launcher;
+  squadala = pkgs.writeShellScriptBin "squadala" ''
+    export OOT_COOP_NO_SHORTCUT=1
+    exec ${squadalaBase}/bin/squadala "$@"
+  '';
+
 in
 {
   home.packages = with pkgs; [
@@ -85,7 +95,7 @@ in
     sableDesktop
     inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.freebuff
     inputs.luffy.packages.${pkgs.stdenv.hostPlatform.system}.luffy
-    inputs.squadala.packages.${pkgs.stdenv.hostPlatform.system}.squadala-launcher
+    squadala
     dusklight
 
     # --- Communication & Social ---
@@ -111,6 +121,18 @@ in
 
   # --- Desktop Entry for Launcher ---
   xdg.desktopEntries = {
+    squadala = {
+      name = "Squadala";
+      genericName = "Ocarina of Time co-op randomizer";
+      comment = "Ocarina of Time co-op randomizer on Longshot: host or join in the game";
+      exec = "${squadala}/bin/squadala";
+      icon = "${config.home.homeDirectory}/.local/share/squadala-launcher/kit/data/squadala-icon.png";
+      terminal = false;
+      categories = [ "Game" ];
+      settings = {
+        StartupWMClass = "squadala";
+      };
+    };
     horizon = {
       name = "Horizon";
       genericName = "Horizon Launcher";

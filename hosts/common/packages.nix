@@ -23,6 +23,7 @@
     libnotify                   # Sending desktop notifications
     micro
     vlc
+    croc
 #    mpd
     lua
     # --- Archives ---

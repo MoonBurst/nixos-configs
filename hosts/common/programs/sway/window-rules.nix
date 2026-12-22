@@ -15,9 +15,13 @@
       { command = "border none"; criteria = { class = ".*"; }; }
 { command = "border none"; criteria = { app_id = ".*"; }; }
 
-      # Keep terminal windows out of screenshots and screen recordings.
-      { command = "hide_from_capture on"; criteria = { app_id = "^com.mitchellh.ghostty$"; }; }
+      # Terminal windows stay visible in screenshots and screen recordings.
+      # Notification popups are layer-shell surfaces, not views, so window
+      # criteria cannot match them. They are hidden with the
+      # layer_hide_from_capture rule below.
 
+      # Hide Horizon from screenshots and streams. It stays visible on screen.
+      { command = "hide_from_capture on"; criteria = { app_id = "horizon-electron"; }; }
 
       { command = "title_format \"[X11] %title\""; criteria = { shell = "xwayland"; }; }
       { command = "title_format \"[WL] %title\""; criteria = { shell = "xdg_shell"; }; }
@@ -26,4 +30,10 @@
     ];
     workspaceLayout = "tabbed";
   };
+
+  # Hide Moonbeauty notification popups from screenshots and streams.
+  # They stay visible on screen but are omitted from captured frames.
+  wayland.windowManager.sway.extraConfig = ''
+    layer_hide_from_capture ^mbs-notif-surface$ on
+  '';
 }
