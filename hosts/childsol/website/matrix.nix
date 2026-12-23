@@ -182,9 +182,9 @@ in
     # Self-service password resets are sent by the homeserver itself; the URI
     # is written by continuwuity-smtp-uri.service below.
     StandardError = "journal";
-    # "info" temporarily so stuck federation transactions show up in the
-    # journal; set back to "warning" once diagnosed. (systemd rejects "warn"
-    # and silently ignores the whole setting.)
+    # Keep full logging so stuck federation transactions show up in the
+    # journal. Release builds drop debug/trace, so "info" is the most detail
+    # available. (systemd rejects "warn" and ignores the whole setting.)
     LogLevelMax = "info";
   };
 
