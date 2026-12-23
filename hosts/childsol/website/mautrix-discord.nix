@@ -101,13 +101,19 @@ let
       substituteInPlace http.go \
         --replace-fail 'func compileTransport(onlyAdvertiseHTTP1InALPN bool, proxy *url.URL) http.RoundTripper {' \
           'func compileTransport(onlyAdvertiseHTTP1InALPN bool, proxy *url.URL) http.RoundTripper {
-	if !onlyAdvertiseHTTP1InALPN {
-		transport := &http.Transport{}
-		if proxy != nil {
-			transport.Proxy = http.ProxyURL(proxy)
-		}
-		return transport
-	}'
+      	if !onlyAdvertiseHTTP1InALPN {
+      		transport := &http.Transport{}
+      		if proxy != nil {
+      			transport.Proxy = http.ProxyURL(proxy)
+      		}
+      		return transport
+      	}'
+      # The gateway handshake also goes through Cloudflare. Use the plain
+      # transport there too; a custom http.Transport uses HTTP/1.1 only, which
+      # is what the websocket handshake needs.
+      substituteInPlace user.go \
+        --replace-fail 'compileTransport(true, proxyURL)' \
+          'compileTransport(false, proxyURL)'
     '';
   };
 
