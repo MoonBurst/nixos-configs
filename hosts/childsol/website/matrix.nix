@@ -7,6 +7,22 @@ let
   tumblrRegistrationPath = "/run/tumblr-registration.yaml";
   doublePuppetRegistrationPath = "/run/doublepuppet-registration.yaml";
 
+  # continuwuity PR #2539 adds per-room incoming event queues. Without it, one
+  # slow room transaction blocks federation across the whole server (bug
+  # #2644), which makes clients show "waiting for this message". The fix is
+  # not in release 26.11.1 yet, so build the PR head commit until it lands.
+  continuwuityPatched = unstablePkgs.matrix-continuwuity.overrideAttrs (_: {
+    version = "26.11.1-pr2539";
+    src = unstablePkgs.fetchFromGitea {
+      domain = "forgejo.ellis.link";
+      owner = "continuwuation";
+      repo = "continuwuity";
+      rev = "f28c1cef93906ae9656e6bab49e70ec45353985a";
+      hash = "sha256-sPS9MQNF34BWAgtcuwbI3C3oqlggKpry6Cj1nJSu0AA=";
+    };
+    cargoHash = "sha256-8/TyOcpo5STgivZcwxrCit8xg8bmZYoE0tlHJo9xDGU=";
+  });
+
   # lettre wants the Gmail address and app password URL-encoded inside the SMTP
   # URI, which sops cannot do, so build the URI at start-up. The file sits next
   # to the state directory, which is writable for the service user on every
@@ -115,7 +131,7 @@ in
 
   services.matrix-continuwuity = {
     enable = true;
-    package = unstablePkgs.matrix-continuwuity;
+    package = continuwuityPatched;
     settings = {
       global = {
         server_name = "moonburst.net";
