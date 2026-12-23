@@ -756,15 +756,14 @@
         "squadala": "squadala_2"
       },
       "locked": {
-        "lastModified": 1797820728,
-        "narHash": "sha256-3+dcp7YZQWm9/8sb9SY/yrTCBtQtSWSQoB3nPPSVb0o=",
-        "path": "/home/moonburst/projects/squadala",
+        "path": "./hosts/moonbeauty/squadala",
         "type": "path"
       },
       "original": {
-        "path": "/home/moonburst/projects/squadala",
+        "path": "./hosts/moonbeauty/squadala",
         "type": "path"
-      }
+      },
+      "parent": []
     },
     "squadala_2": {
       "flake": false,

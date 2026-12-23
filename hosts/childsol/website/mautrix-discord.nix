@@ -8,8 +8,19 @@ let
   # Also check this room for missed Discord messages when a message is sent or
   # received, so the bridge does not need a restart to recover a gap.
   # The source patch is inline so no separate patch file is needed.
-  mautrixDiscord = unstablePkgs.mautrix-discord.overrideAttrs (old: {
-    postPatch = (old.postPatch or "") + ''
+  # This bridge (0.7.x) has no goolm support. Bridge encryption is already
+  # disabled in the config below (the bot account is deactivated), so build
+  # with nocrypto. That drops the libolm dependency (an insecure package) and
+  # the result does not link libolm.
+  mautrixDiscord = unstablePkgs.buildGoModule {
+    pname = "mautrix-discord";
+    inherit (unstablePkgs.mautrix-discord) version src;
+    vendorHash = unstablePkgs.mautrix-discord.vendorHash;
+    ldflags = [ "-s" "-w" ];
+    tags = [ "nocrypto" ];
+    doCheck = false;
+    meta.mainProgram = "mautrix-discord";
+    postPatch = ''
       patch -p1 <<'PATCH_EOF'
       diff --git a/backfill.go b/backfill.go
       index c4966bd..8c36d10 100644
@@ -83,8 +94,22 @@ let
        
        	var description string
       PATCH_EOF
+      # Discord's Cloudflare edge blocks mautrix-discord's impersonated Chrome
+      # TLS fingerprint (HTTP 403, code 40333) from this host, while the normal
+      # Go HTTP transport works. Keep the Chrome fingerprint only for the
+      # gateway HTTP/1.1 web socket handshake; use a plain transport for REST.
+      substituteInPlace http.go \
+        --replace-fail 'func compileTransport(onlyAdvertiseHTTP1InALPN bool, proxy *url.URL) http.RoundTripper {' \
+          'func compileTransport(onlyAdvertiseHTTP1InALPN bool, proxy *url.URL) http.RoundTripper {
+	if !onlyAdvertiseHTTP1InALPN {
+		transport := &http.Transport{}
+		if proxy != nil {
+			transport.Proxy = http.ProxyURL(proxy)
+		}
+		return transport
+	}'
     '';
-  });
+  };
 
 in
 {

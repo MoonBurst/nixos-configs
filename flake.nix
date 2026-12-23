@@ -50,9 +50,10 @@
     llm-agents.url = "github:numtide/llm-agents.nix";
 
     # Squadala! co-op launcher (self-updating release kit, builds from your own
-    # .nup). Source of the flake is ~/projects/squadala.
+    # .nup). The flake lives in the repo so every host can check the flake.
+    # Only moonbeauty installs the package.
     squadala = {
-      url = "path:/home/moonburst/projects/squadala";
+      url = "path:./hosts/moonbeauty/squadala";
       inputs.nixpkgs.follows = "nixpkgs-unstable";
     };
 

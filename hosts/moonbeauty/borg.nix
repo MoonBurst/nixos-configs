@@ -67,16 +67,6 @@ let
   '';
 in
 {
-  sops.defaultSopsFile = ../../secrets.yaml;
-
-  sops.secrets = {
-    moonburst_password = {};
-    borg_passphrase = {};
-    nextcloud_url = {};
-    nextcloud_user = {};
-    nextcloud_pass = {};
-  };
-
   # 1. Main Borg Backup Job (Scheduled Daily at 9:00 AM)
   services.borgbackup.jobs = {
     "MoonBeauty-Local" = {

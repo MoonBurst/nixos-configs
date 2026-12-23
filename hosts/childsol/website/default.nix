@@ -6,9 +6,6 @@ let
   # files do not each import nixpkgs-unstable on their own.
   unstablePkgs = import (if inputs ? nixpkgs-unstable then inputs.nixpkgs-unstable else pkgs.path) {
     system = pkgs.stdenv.hostPlatform.system;
-    config = {
-      permittedInsecurePackages = [ "olm-3.2.16" ];
-    };
   };
 in
 {

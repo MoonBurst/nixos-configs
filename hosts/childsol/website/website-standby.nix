@@ -541,6 +541,13 @@ in
 
   # Root key login is only allowed from the Tailscale network, and only with a key.
   services.openssh.settings.PermitRootLogin = lib.mkForce "prohibit-password";
+
+  # Childsol checks the failover marker over root SSH every 10 seconds. Each
+  # login starts a short-lived root user manager. switch-to-configuration can
+  # then fail to open its dbus connection while reloading root user units.
+  # Keep the root user manager active so its dbus socket is always ready.
+  users.users.root.linger = true;
+
   users.users.root.openssh.authorizedKeys.keys = [
     "from=\"100.64.0.0/10,fd7a:115c:a1e0::/48\" ${childsolHostKey}"
   ];

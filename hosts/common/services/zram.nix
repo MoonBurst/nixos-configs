@@ -46,10 +46,6 @@
   # takes mode/user/group/age/argument, and only four fields were given, so
   # systemd-tmpfiles rejected them with "Write file requires argument".)
 
-  # Steam and gaming integration
-  programs.steam.enable = true;
-  programs.gamemode.enable = true;
-
   # Low latency kernel memory tuning and reserve thresholds
   boot.kernel.sysctl = {
     "vm.swappiness" = 150;

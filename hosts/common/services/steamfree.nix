@@ -245,6 +245,7 @@ in
     # session. It follows the unit, so ASF restarts do not blind it.
     systemd.user.services.steamfree-notify = mkIf cfg.notify {
       description = "Notify when ASF claims a free Steam package";
+      unitConfig.ConditionUser = "moonburst";
       wantedBy = [ "default.target" ];
       serviceConfig = {
         ExecStart = "${claimNotifyScript}";

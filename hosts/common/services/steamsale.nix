@@ -76,6 +76,7 @@ in
   config = mkIf cfg.enable {
     systemd.user.services."steamsale-checker" = {
       description = "Check Steam Wishlist Discounts";
+      unitConfig.ConditionUser = "moonburst";
       serviceConfig = {
         ExecStart = "${steamCheckScript}";
         Type = "oneshot";
@@ -84,6 +85,7 @@ in
 
     systemd.user.timers."steamsale-checker" = {
       description = "Run Steam Sale Checker Every 12 Hours";
+      unitConfig.ConditionUser = "moonburst";
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = cfg.interval;

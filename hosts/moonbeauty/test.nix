@@ -1,15 +1,6 @@
 { pkgs, ... }:
 
 {
-  # Fix: Using age.sshKeyPaths to properly support your Ed25519 host key
-  sops.age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
-
-  # Permit unfree and insecure packages for Steam and Matrix
-  nixpkgs.config.allowUnfree = true;
-  nixpkgs.config.permittedInsecurePackages = [
-    "olm-3.2.16"
-  ];
-
   services.keyd = {
     enable = true;
     keyboards.default = {

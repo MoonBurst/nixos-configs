@@ -1,0 +1,44 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797460341,
+        "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "squadala": "squadala"
+      }
+    },
+    "squadala": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797812485,
+        "narHash": "sha256-RsBDjEhcm1gjTwXKbQRgQDWwVrMsCVjw5e9DAWxiuLY=",
+        "owner": "daurosk",
+        "repo": "oot-remake-multiplayer",
+        "rev": "b07b700c81221bc34e86a477d22c56ff78525ba4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "daurosk",
+        "repo": "oot-remake-multiplayer",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
