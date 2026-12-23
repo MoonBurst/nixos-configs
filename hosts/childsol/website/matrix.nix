@@ -176,10 +176,10 @@ in
     # Self-service password resets are sent by the homeserver itself; the URI
     # is written by continuwuity-smtp-uri.service below.
     StandardError = "journal";
-    # "warning" instead of "err": routine chatter stays quiet but a broken
-    # federation or media setup still shows up. (systemd rejects "warn" and
-    # silently ignores the whole setting.)
-    LogLevelMax = "warning";
+    # "info" temporarily so stuck federation transactions show up in the
+    # journal; set back to "warning" once diagnosed. (systemd rejects "warn"
+    # and silently ignores the whole setting.)
+    LogLevelMax = "info";
   };
 
   # lettre wants the Gmail address and app password URL-encoded inside the SMTP
