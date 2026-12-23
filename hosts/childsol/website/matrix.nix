@@ -78,10 +78,6 @@ let
   '';
 in
 {
-  nixpkgs.config.permittedInsecurePackages = [
-    "olm-3.2.16"
-  ];
-
   sops.secrets = {
     "matrix_macaroon_secret" = { owner = "continuwuity"; };
     "matrix_registration_secret" = { owner = "continuwuity"; };
@@ -131,8 +127,10 @@ in
         };
         max_request_size = 800000000;
         allow_registration = true;
-        url_preview = true;
-        url_preview_ip_range_blacklist = [
+        # Current URL preview keys: previews need a domain allowlist, and the
+        # IP denylist blocks private, loopback, and link-local targets.
+        url_preview_domain_explicit_allowlist = [ "*" ];
+        ip_range_denylist = [
           "0.0.0.0/8"
           "10.0.0.0/8"
           "100.64.0.0/10"
@@ -140,12 +138,20 @@ in
           "169.254.0.0/16"
           "172.16.0.0/12"
           "192.0.0.0/24"
+          "192.0.2.0/24"
+          "192.88.99.0/24"
           "192.168.0.0/16"
           "198.18.0.0/15"
+          "198.51.100.0/24"
+          "203.0.113.0/24"
+          "224.0.0.0/4"
           "::/128"
           "::1/128"
           "fc00::/7"
           "fe80::/10"
+          "fec0::/10"
+          "ff00::/8"
+          "2001:db8::/32"
         ];
       };
       appservice.config_files = [
