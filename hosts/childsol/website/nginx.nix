@@ -337,7 +337,7 @@ in
         extraConfig = matrixProxyConfig + ''
           proxy_buffering off;
           # TEMPORARY: debug logging for the phone sync problem. Remove after use.
-          access_log /tmp/nginx-matrix-debug.log combined;
+          access_log /dev/shm/nginx-matrix-debug.log combined;
         '';
       };
 
@@ -436,6 +436,9 @@ in
       };
     };
   };
+
+  # TEMPORARY: make the debug log readable while diagnosing the phone sync.
+  systemd.services.nginx.serviceConfig.UMask = lib.mkForce "0022";
 
   systemd.services.cloudflared-tunnel = {
     wantedBy = [ "multi-user.target" ];
