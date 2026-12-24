@@ -170,6 +170,7 @@ in
     limit_req_zone $binary_remote_addr zone=auth:10m rate=12r/m;
     limit_req_zone $binary_remote_addr zone=portal:10m rate=20r/m;
     limit_req_status 429;
+
   '';
 
   services.nginx.virtualHosts."_" = {
@@ -335,6 +336,8 @@ in
         # reason).
         extraConfig = matrixProxyConfig + ''
           proxy_buffering off;
+          # TEMPORARY: debug logging for the phone sync problem. Remove after use.
+          access_log /tmp/nginx-matrix-debug.log combined;
         '';
       };
 
