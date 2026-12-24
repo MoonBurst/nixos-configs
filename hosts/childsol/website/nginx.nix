@@ -329,7 +329,13 @@ in
       "/_matrix" = {
         proxyPass = "http://127.0.0.1:6167";
         proxyWebsockets = true;
-        extraConfig = matrixProxyConfig;
+        # Sliding sync streams events in one long response, and mobile clients
+        # use it. Buffering holds that stream back, so the phone updates late
+        # (the media block below already turns buffering off for the same
+        # reason).
+        extraConfig = matrixProxyConfig + ''
+          proxy_buffering off;
+        '';
       };
 
       "/" = {

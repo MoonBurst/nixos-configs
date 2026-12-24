@@ -1,5 +1,5 @@
 diff --git a/include/sway/commands.h b/include/sway/commands.h
-index 389c382..02b637c 100644
+index a24a57b..bb7b22c 100644
 --- a/include/sway/commands.h
 +++ b/include/sway/commands.h
 @@ -144,12 +144,14 @@ sway_cmd cmd_force_focus_wrapping;
@@ -52,7 +52,7 @@ index 0000000..cb6a5b2
 +
 +#endif
 diff --git a/include/sway/output.h b/include/sway/output.h
-index ae2e50d..3e5dca5 100644
+index 1bd178f..41090f3 100644
 --- a/include/sway/output.h
 +++ b/include/sway/output.h
 @@ -12,6 +12,7 @@
@@ -94,7 +94,7 @@ index 26148a9..63065f5 100644
  
  bool view_init(struct sway_view *view, enum sway_view_type type,
 diff --git a/sway/commands.c b/sway/commands.c
-index c2c12ee..0341b65 100644
+index c37fc28..8812896 100644
 --- a/sway/commands.c
 +++ b/sway/commands.c
 @@ -73,7 +73,9 @@ static const struct cmd_handler handlers[] = {
@@ -520,18 +520,18 @@ index c8f4859..421d0fe 100644
  	wlr_fractional_scale_v1_notify_scale(surface->layer_surface->surface,
  		layer_surface->output->scale);
 diff --git a/sway/desktop/output.c b/sway/desktop/output.c
-index 12dc9cc..0b4a96e 100644
+index 8e20b9a..919eb4b 100644
 --- a/sway/desktop/output.c
 +++ b/sway/desktop/output.c
-@@ -21,6 +21,7 @@
+@@ -24,6 +24,7 @@
  #include "config.h"
  #include "log.h"
  #include "sway/config.h"
 +#include "sway/desktop/capture.h"
  #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
  #include "sway/input/input-manager.h"
- #include "sway/input/seat.h"
-@@ -293,6 +294,21 @@ static int output_repaint_timer_handler(void *data) {
+@@ -514,6 +515,21 @@ static int output_repaint_timer_handler(void *data) {
  		return 0;
  	}
  
@@ -553,7 +553,7 @@ index 12dc9cc..0b4a96e 100644
  	if (output_can_tear(output)) {
  		pending.tearing_page_flip = true;
  
-@@ -306,6 +322,10 @@ static int output_repaint_timer_handler(void *data) {
+@@ -527,6 +543,10 @@ static int output_repaint_timer_handler(void *data) {
  	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
  		sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
  	}
@@ -564,7 +564,7 @@ index 12dc9cc..0b4a96e 100644
  	wlr_output_state_finish(&pending);
  	return 0;
  }
-@@ -436,8 +456,9 @@ static void begin_destroy(struct sway_output *output) {
+@@ -662,8 +682,9 @@ static void begin_destroy(struct sway_output *output) {
  	wl_list_remove(&output->frame.link);
  	wl_list_remove(&output->request_state.link);
  
@@ -576,7 +576,7 @@ index 12dc9cc..0b4a96e 100644
  	wlr_scene_output_destroy(output->scene_output);
  	output->scene_output = NULL;
  
-@@ -579,6 +600,11 @@ void handle_new_output(struct wl_listener *listener, void *data) {
+@@ -805,6 +826,11 @@ void handle_new_output(struct wl_listener *listener, void *data) {
  	output->server = server;
  	output->scene_output = scene_output;
  
@@ -618,7 +618,7 @@ index 3b69ad3..da275ef 100644
  	json_object_object_add(object, "sandbox_engine",
  			sandbox_engine ? json_object_new_string(sandbox_engine) : NULL);
 diff --git a/sway/meson.build b/sway/meson.build
-index cb03a4d..459e4b3 100644
+index ac13032..efde761 100644
 --- a/sway/meson.build
 +++ b/sway/meson.build
 @@ -15,6 +15,7 @@ sway_sources = files(
@@ -658,7 +658,7 @@ index 8fe79c0..84c9f21 100644
  
  	wlr_allocator_destroy(old_allocator);
 diff --git a/sway/sway.5.scd b/sway/sway.5.scd
-index 952d243..029a9f8 100644
+index 5d9c741..4be0509 100644
 --- a/sway/sway.5.scd
 +++ b/sway/sway.5.scd
 @@ -795,6 +795,26 @@ The default colors are:

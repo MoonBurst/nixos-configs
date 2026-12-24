@@ -1,0 +1,428 @@
+diff --git a/include/wlr/types/wlr_output.h b/include/wlr/types/wlr_output.h
+index 4485b36..aeb1598 100644
+--- a/include/wlr/types/wlr_output.h
++++ b/include/wlr/types/wlr_output.h
+@@ -436,6 +436,15 @@ void wlr_output_lock_software_cursors(struct wlr_output *output, bool lock);
+  */
+ void wlr_output_add_software_cursors_to_render_pass(struct wlr_output *output,
+ 	struct wlr_render_pass *render_pass, const pixman_region32_t *damage);
++
++/**
++ * Render software cursors with a magnifier transform. src_x and src_y are the
++ * source rectangle origin in output-local logical coordinates. zoom_x and
++ * zoom_y are the magnification factors. Use 0, 0, 1, 1 for no magnification.
++ */
++void wlr_output_add_software_cursors_to_render_pass_zoomed(struct wlr_output *output,
++	struct wlr_render_pass *render_pass, const pixman_region32_t *damage,
++	double src_x, double src_y, float zoom_x, float zoom_y);
+ /**
+  * Get the set of DRM formats suitable for the primary buffer, assuming a
+  * buffer with the specified capabilities.
+diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
+index 6c627b1..eceb06d 100644
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -230,6 +230,9 @@ struct wlr_scene_output {
+ 
+ 	struct wlr_damage_ring damage_ring;
+ 
++	// True while the last frame used the magnifier.
++	bool zoomed;
++
+ 	int x, y;
+ 
+ 	struct {
+@@ -595,7 +598,30 @@ void wlr_scene_output_destroy(struct wlr_scene_output *scene_output);
+ void wlr_scene_output_set_position(struct wlr_scene_output *scene_output,
+ 	int lx, int ly);
+ 
++/**
++ * Damage the whole output, scheduling a new frame.
++ */
++void wlr_scene_output_damage_whole(struct wlr_scene_output *scene_output);
++
+ struct wlr_scene_output_state_options {
++	/**
++	 * Magnifier source rectangle, in scene layout coordinates. When width and
++	 * height are greater than zero, this area is scaled to fill the output.
++	 * The renderer draws the whole scene, including software cursors, zoomed
++	 * in real time. Leave zeroed to disable magnification.
++	 */
++	struct wlr_box zoom_src;
++
++	/**
++	 * Round magnifying lens. lens_src is the source rectangle in scene layout
++	 * coordinates. lens_x and lens_y are the lens center in scene layout
++	 * coordinates. lens_radius is the lens radius in logical output pixels.
++	 * Leave lens_src zeroed to disable the lens.
++	 */
++	struct wlr_box lens_src;
++	double lens_x, lens_y;
++	double lens_radius;
++
+ 	struct wlr_scene_timer *timer;
+ 
+ 	/**
+diff --git a/types/output/cursor.c b/types/output/cursor.c
+index 5e93b0b..29b7ecf 100644
+--- a/types/output/cursor.c
++++ b/types/output/cursor.c
+@@ -1,5 +1,6 @@
+ #include <assert.h>
+ #include <drm_fourcc.h>
++#include <math.h>
+ #include <stdlib.h>
+ #include <wlr/interfaces/wlr_output.h>
+ #include <wlr/render/allocator.h>
+@@ -90,8 +91,17 @@ static void output_cursor_get_box(struct wlr_output_cursor *cursor,
+ 
+ void wlr_output_add_software_cursors_to_render_pass(struct wlr_output *output,
+ 		struct wlr_render_pass *render_pass, const pixman_region32_t *damage) {
++	wlr_output_add_software_cursors_to_render_pass_zoomed(output, render_pass,
++		damage, 0, 0, 1, 1);
++}
++
++void wlr_output_add_software_cursors_to_render_pass_zoomed(struct wlr_output *output,
++		struct wlr_render_pass *render_pass, const pixman_region32_t *damage,
++		double src_x, double src_y, float zoom_x, float zoom_y) {
+ 	int width, height;
+ 	wlr_output_transformed_resolution(output, &width, &height);
++	bool zoomed = zoom_x != 1.0f || zoom_y != 1.0f ||
++		src_x != 0.0 || src_y != 0.0;
+ 
+ 	struct wlr_output_cursor *cursor;
+ 	wl_list_for_each(cursor, &output->cursors, link) {
+@@ -107,6 +117,14 @@ void wlr_output_add_software_cursors_to_render_pass(struct wlr_output *output,
+ 
+ 		struct wlr_box box;
+ 		output_cursor_get_box(cursor, &box);
++		if (zoomed) {
++			box.x = (int)lround((box.x / output->scale - src_x) *
++				output->scale * zoom_x);
++			box.y = (int)lround((box.y / output->scale - src_y) *
++				output->scale * zoom_y);
++			box.width = (int)lround(box.width * zoom_x);
++			box.height = (int)lround(box.height * zoom_y);
++		}
+ 		wlr_box_transform(&box, &box,
+ 			wlr_output_transform_invert(output->transform), width, height);
+ 
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+index 1242c77..112aab3 100644
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -1,4 +1,5 @@
+ #include <assert.h>
++#include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <wlr/backend.h>
+@@ -314,17 +315,26 @@ static uint32_t region_area(const pixman_region32_t *region) {
+ 	return area;
+ }
+ 
+-static void scale_region(pixman_region32_t *region, float scale, bool round_up) {
+-	wlr_region_scale(region, region, scale);
++static void scale_region_xy(pixman_region32_t *region, float scale_x,
++		float scale_y, bool round_up) {
++	wlr_region_scale_xy(region, region, scale_x, scale_y);
+ 
+-	if (round_up && floor(scale) != scale) {
++	if (round_up && (floor(scale_x) != scale_x || floor(scale_y) != scale_y)) {
+ 		wlr_region_expand(region, region, 1);
+ 	}
+ }
+ 
++static void scale_region(pixman_region32_t *region, float scale, bool round_up) {
++	scale_region_xy(region, scale, scale, round_up);
++}
++
+ struct render_data {
+ 	enum wl_output_transform transform;
+ 	float scale;
++	float zoom_x, zoom_y;
++	int dst_px, dst_py;
++	const pixman_region32_t *clip;
++	bool overlay_pass;
+ 	struct wlr_box logical;
+ 	int trans_width, trans_height;
+ 
+@@ -337,7 +347,9 @@ struct render_data {
+ static void logical_to_buffer_coords(pixman_region32_t *region, const struct render_data *data,
+ 		bool round_up) {
+ 	enum wl_output_transform transform = wlr_output_transform_invert(data->transform);
+-	scale_region(region, data->scale, round_up);
++	scale_region_xy(region, data->scale * data->zoom_x,
++		data->scale * data->zoom_y, round_up);
++	pixman_region32_translate(region, data->dst_px, data->dst_py);
+ 	wlr_region_transform(region, region, transform, data->trans_width, data->trans_height);
+ }
+ 
+@@ -353,20 +365,45 @@ static int scale_length(int length, int offset, float scale) {
+ 	return round((offset + length) * scale) - round(offset * scale);
+ }
+ 
+-static void scale_box(struct wlr_box *box, float scale) {
+-	box->width = scale_length(box->width, box->x, scale);
+-	box->height = scale_length(box->height, box->y, scale);
+-	box->x = round(box->x * scale);
+-	box->y = round(box->y * scale);
++static void scale_box_xy(struct wlr_box *box, float scale_x, float scale_y) {
++	box->width = scale_length(box->width, box->x, scale_x);
++	box->height = scale_length(box->height, box->y, scale_y);
++	box->x = round(box->x * scale_x);
++	box->y = round(box->y * scale_y);
+ }
+ 
+ static void transform_output_box(struct wlr_box *box, const struct render_data *data) {
+ 	enum wl_output_transform transform = wlr_output_transform_invert(data->transform);
+-	scale_box(box, data->scale);
++	scale_box_xy(box, data->scale * data->zoom_x, data->scale * data->zoom_y);
++	box->x += data->dst_px;
++	box->y += data->dst_py;
+ 	wlr_box_transform(box, box, transform, data->trans_width, data->trans_height);
+ }
+ 
+-static void scene_output_damage(struct wlr_scene_output *scene_output,
++static void scene_output_make_circle(pixman_region32_t *region, double cx,
++		double cy, double radius) {
++	pixman_region32_init(region);
++	if (radius <= 0.0) {
++		return;
++	}
++	int y0 = (int)floor(cy - radius);
++	int y1 = (int)ceil(cy + radius);
++	for (int y = y0; y < y1; ++y) {
++		double dy = (double)y + 0.5 - cy;
++		double rem = radius * radius - dy * dy;
++		if (rem <= 0.0) {
++			continue;
++		}
++		double half = sqrt(rem);
++		int x1 = (int)ceil(cx - half);
++		int x2 = (int)floor(cx + half);
++		if (x2 > x1) {
++			pixman_region32_union_rect(region, region, x1, y, x2 - x1, 1);
++		}
++	}
++}
++
++static void scene_output_damage_region(struct wlr_scene_output *scene_output,
+ 		const pixman_region32_t *damage) {
+ 	struct wlr_output *output = scene_output->output;
+ 
+@@ -385,12 +422,36 @@ static void scene_output_damage(struct wlr_scene_output *scene_output,
+ 	pixman_region32_fini(&clipped);
+ }
+ 
++static void scene_output_damage(struct wlr_scene_output *scene_output,
++		const pixman_region32_t *damage) {
++	// Magnification changes the mapping between scene coordinates and output
++	// pixels. When it is active, conservatively damage the whole output.
++	if (scene_output->zoomed) {
++		struct wlr_output *output = scene_output->output;
++		pixman_region32_t whole;
++		pixman_region32_init_rect(&whole, 0, 0, output->width, output->height);
++		scene_output_damage_region(scene_output, &whole);
++		pixman_region32_fini(&whole);
++		return;
++	}
++	scene_output_damage_region(scene_output, damage);
++}
++
+ static void scene_output_damage_whole(struct wlr_scene_output *scene_output) {
+ 	struct wlr_output *output = scene_output->output;
+ 
+ 	pixman_region32_t damage;
+ 	pixman_region32_init_rect(&damage, 0, 0, output->width, output->height);
+-	scene_output_damage(scene_output, &damage);
++	scene_output_damage_region(scene_output, &damage);
++	pixman_region32_fini(&damage);
++}
++
++void wlr_scene_output_damage_whole(struct wlr_scene_output *scene_output) {
++	struct wlr_output *output = scene_output->output;
++
++	pixman_region32_t damage;
++	pixman_region32_init_rect(&damage, 0, 0, output->width, output->height);
++	scene_output_damage_region(scene_output, &damage);
+ 	pixman_region32_fini(&damage);
+ }
+ 
+@@ -1457,6 +1518,9 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
+ 	pixman_region32_translate(&render_region, -data->logical.x, -data->logical.y);
+ 	logical_to_buffer_coords(&render_region, data, true);
+ 	pixman_region32_intersect(&render_region, &render_region, &data->damage);
++	if (data->clip != NULL) {
++		pixman_region32_intersect(&render_region, &render_region, data->clip);
++	}
+ 	if (pixman_region32_empty(&render_region)) {
+ 		pixman_region32_fini(&render_region);
+ 		return;
+@@ -1558,13 +1622,15 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
+ 			.wait_point = scene_buffer->wait_point,
+ 		});
+ 
+-		struct wlr_scene_output_sample_event sample_event = {
+-			.output = data->output,
+-			.direct_scanout = false,
+-			.release_timeline = data->output->in_timeline,
+-			.release_point = data->output->in_point,
+-		};
+-		wl_signal_emit_mutable(&scene_buffer->events.output_sample, &sample_event);
++		if (!data->overlay_pass) {
++			struct wlr_scene_output_sample_event sample_event = {
++				.output = data->output,
++				.direct_scanout = false,
++				.release_timeline = data->output->in_timeline,
++				.release_point = data->output->in_point,
++			};
++			wl_signal_emit_mutable(&scene_buffer->events.output_sample, &sample_event);
++		}
+ 
+ 		if (entry->highlight_transparent_region) {
+ 			wlr_render_pass_add_rect(data->render_pass, &(struct wlr_render_rect_options){
+@@ -2351,6 +2417,8 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 	struct render_data render_data = {
+ 		.transform = output->transform,
+ 		.scale = output->scale,
++		.zoom_x = 1.0f,
++		.zoom_y = 1.0f,
+ 		.logical = { .x = scene_output->x, .y = scene_output->y },
+ 		.output = scene_output,
+ 	};
+@@ -2380,8 +2448,26 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 	wlr_output_transform_coords(render_data.transform,
+ 		&render_data.trans_width, &render_data.trans_height);
+ 
+-	render_data.logical.width = render_data.trans_width / render_data.scale;
+-	render_data.logical.height = render_data.trans_height / render_data.scale;
++	bool lens = options->lens_src.width > 0 && options->lens_src.height > 0 &&
++		options->lens_radius > 0.0;
++	bool zoomed = !lens && options->zoom_src.width > 0 &&
++		options->zoom_src.height > 0;
++	if (zoomed) {
++		render_data.logical = options->zoom_src;
++		render_data.zoom_x = (float)render_data.trans_width /
++			((float)render_data.logical.width * render_data.scale);
++		render_data.zoom_y = (float)render_data.trans_height /
++			((float)render_data.logical.height * render_data.scale);
++	} else {
++		render_data.logical.width = render_data.trans_width / render_data.scale;
++		render_data.logical.height = render_data.trans_height / render_data.scale;
++	}
++
++	bool was_zoomed = scene_output->zoomed;
++	scene_output->zoomed = zoomed || lens;
++	if (was_zoomed != scene_output->zoomed) {
++		scene_output_damage_whole(scene_output);
++	}
+ 
+ 	struct render_list_constructor_data list_con = {
+ 		.box = render_data.logical,
+@@ -2448,7 +2534,7 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 	// - There are no color transforms that need to be applied
+ 	// - Damage highlight debugging is not enabled
+ 	enum scene_direct_scanout_result scanout_result = SCANOUT_INELIGIBLE;
+-	if (options->color_transform == NULL && !render_gamma_lut && list_len == 1
++	if (!zoomed && options->color_transform == NULL && !render_gamma_lut && list_len == 1
+ 			&& debug_damage != WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
+ 		scanout_result = scene_entry_try_direct_scanout(&list_data[0], state, &render_data);
+ 	}
+@@ -2540,6 +2626,51 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 	wlr_damage_ring_rotate_buffer(&scene_output->damage_ring, buffer,
+ 		&render_data.damage);
+ 
++	pixman_region32_t lens_clip, lens_ring;
++	bool lens_regions = false;
++	struct render_data lens_data = {0};
++	if (lens) {
++		lens_data = render_data;
++		lens_data.logical = options->lens_src;
++		double diameter = options->lens_radius * 2.0;
++		lens_data.zoom_x = (float)(diameter / lens_data.logical.width);
++		lens_data.zoom_y = (float)(diameter / lens_data.logical.height);
++		double cx = options->lens_x - scene_output->x;
++		double cy = options->lens_y - scene_output->y;
++		lens_data.dst_px = (int)lround((cx - options->lens_radius) * render_data.scale);
++		lens_data.dst_py = (int)lround((cy - options->lens_radius) * render_data.scale);
++		lens_data.overlay_pass = true;
++		lens_data.clip = &lens_clip;
++
++		double center_px_x = cx * render_data.scale;
++		double center_px_y = cy * render_data.scale;
++		double radius_px = options->lens_radius * render_data.scale;
++		enum wl_output_transform transform =
++			wlr_output_transform_invert(render_data.transform);
++
++		pixman_region32_t pre;
++		scene_output_make_circle(&pre, center_px_x, center_px_y, radius_px);
++		pixman_region32_init(&lens_clip);
++		wlr_region_transform(&lens_clip, &pre, transform,
++			render_data.trans_width, render_data.trans_height);
++		pixman_region32_fini(&pre);
++
++		double border_px = fmax(2.0 * render_data.scale, 1.0);
++		pixman_region32_t outer, inner, pre_ring;
++		scene_output_make_circle(&outer, center_px_x, center_px_y, radius_px);
++		scene_output_make_circle(&inner, center_px_x, center_px_y,
++			fmax(radius_px - border_px, 0.0));
++		pixman_region32_init(&pre_ring);
++		pixman_region32_subtract(&pre_ring, &outer, &inner);
++		pixman_region32_init(&lens_ring);
++		wlr_region_transform(&lens_ring, &pre_ring, transform,
++			render_data.trans_width, render_data.trans_height);
++		pixman_region32_fini(&pre_ring);
++		pixman_region32_fini(&outer);
++		pixman_region32_fini(&inner);
++		lens_regions = true;
++	}
++
+ 	pixman_region32_t background;
+ 	pixman_region32_init(&background);
+ 	pixman_region32_copy(&background, &render_data.damage);
+@@ -2561,7 +2692,7 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 			scene_node_opaque_region(entry->node, entry->x, entry->y, &opaque);
+ 			pixman_region32_intersect(&opaque, &opaque, &entry->node->visible);
+ 
+-			pixman_region32_translate(&opaque, -scene_output->x, -scene_output->y);
++			pixman_region32_translate(&opaque, -render_data.logical.x, -render_data.logical.y);
+ 			logical_to_buffer_coords(&opaque, &render_data, false);
+ 			pixman_region32_subtract(&background, &background, &opaque);
+ 			pixman_region32_fini(&opaque);
+@@ -2621,7 +2752,34 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 		}
+ 	}
+ 
+-	wlr_output_add_software_cursors_to_render_pass(output, render_pass, &render_data.damage);
++	if (lens_regions) {
++		wlr_render_pass_add_rect(render_pass, &(struct wlr_render_rect_options){
++			.box = { .width = buffer->width, .height = buffer->height },
++			.color = { .r = 0, .g = 0, .b = 0, .a = 1 },
++			.clip = &lens_clip,
++		});
++		for (int i = list_len - 1; i >= 0; i--) {
++			scene_entry_render(&list_data[i], &lens_data);
++		}
++		wlr_render_pass_add_rect(render_pass, &(struct wlr_render_rect_options){
++			.box = { .width = buffer->width, .height = buffer->height },
++			.color = { .r = 0.08f, .g = 0.08f, .b = 0.08f, .a = 0.9f },
++			.clip = &lens_ring,
++		});
++		pixman_region32_fini(&lens_clip);
++		pixman_region32_fini(&lens_ring);
++	}
++
++	if (zoomed) {
++		wlr_output_add_software_cursors_to_render_pass_zoomed(output, render_pass,
++			&render_data.damage,
++			render_data.logical.x - scene_output->x,
++			render_data.logical.y - scene_output->y,
++			render_data.zoom_x, render_data.zoom_y);
++	} else {
++		wlr_output_add_software_cursors_to_render_pass(output, render_pass,
++			&render_data.damage);
++	}
+ 	pixman_region32_fini(&render_data.damage);
+ 
+ 	if (!wlr_render_pass_submit(render_pass)) {

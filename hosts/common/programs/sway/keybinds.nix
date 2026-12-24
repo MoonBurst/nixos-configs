@@ -35,7 +35,7 @@ in
     "${super}+k"     = "exec ~/.local/bin/moonbeauty --clipboard";
     "${super}+Shift+k" = "exec save-replay";
     "${super}+l"     = "exec ~/.local/bin/moonbeauty --lockscreen";
-    # "${super}+m" = "exec ~/.local/bin/mbs toggle Magnifier";   # removed: no Magnifier target exists in OverlayTarget
+    "${super}+m"     = "exec ~/.local/bin/moonbeauty --magnifier";
     "${super}+o"     = "exec ~/.local/bin/moonbeauty --todo";
     "${super}+v" = "exec dictate";
     #"Escape" = "exec kitty";
@@ -120,5 +120,10 @@ in
     # **Mouse Clicks**
     "--no-repeat f3" = "seat - cursor press button1";
     "--release f3"   = "seat - cursor release button1";
+
+    # **Screen Zoom**
+    "${super}+Control+equal" = "zoom in";
+    "${super}+Control+minus" = "zoom out";
+    "${super}+Control+0"     = "zoom reset";
   };
 }

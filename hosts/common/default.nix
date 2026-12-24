@@ -14,6 +14,7 @@
     ./programs/librewolf.nix
     ./programs/nemo.nix
     ./programs/ungoogled.nix
+    ./programs/sway/sway-zoom.nix
   ];
 
   programs.sway.enable = true;

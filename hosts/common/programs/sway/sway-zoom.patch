@@ -1,0 +1,555 @@
+diff --git a/include/sway/commands.h b/include/sway/commands.h
+index 389c382..a24a57b 100644
+--- a/include/sway/commands.h
++++ b/include/sway/commands.h
+@@ -319,4 +319,6 @@ sway_cmd cmd_ipc_cmd;
+ sway_cmd cmd_ipc_events;
+ sway_cmd cmd_ipc_event_cmd;
+ 
++sway_cmd cmd_zoom;
++
+ #endif
+diff --git a/include/sway/output.h b/include/sway/output.h
+index ae2e50d..1bd178f 100644
+--- a/include/sway/output.h
++++ b/include/sway/output.h
+@@ -72,8 +72,29 @@ struct sway_output {
+ 
+ 	bool allow_tearing;
+ 	bool hdr;
++
++	// Real-time magnifier state. zoom 1.0 means disabled.
++	float zoom;
++	double zoom_x, zoom_y; // focal point in layout coordinates
++	bool zoom_cursor_locked;
++	struct wlr_box zoom_last_src;
++
++	// Round lens state for this output.
++	bool lens_active;
++	struct wlr_box lens_last_src;
++	double lens_last_x, lens_last_y;
++};
++
++struct sway_magnifier {
++	bool enabled;
++	float zoom;
++	int radius; // logical pixels
+ };
+ 
++extern struct sway_magnifier magnifier;
++
++void magnifier_update(void);
++
+ struct sway_output_non_desktop {
+ 	struct wlr_output *wlr_output;
+ 
+@@ -84,6 +105,8 @@ struct sway_output *output_create(struct wlr_output *wlr_output);
+ 
+ void output_destroy(struct sway_output *output);
+ 
++void output_set_zoom(struct sway_output *output, float zoom);
++
+ void output_begin_destroy(struct sway_output *output);
+ 
+ struct sway_output *output_from_wlr_output(struct wlr_output *output);
+diff --git a/sway/commands.c b/sway/commands.c
+index c2c12ee..c37fc28 100644
+--- a/sway/commands.c
++++ b/sway/commands.c
+@@ -140,6 +140,7 @@ static const struct cmd_handler command_handlers[] = {
+ 	{ "title_format", cmd_title_format },
+ 	{ "unmark", cmd_unmark },
+ 	{ "urgent", cmd_urgent },
++	{ "zoom", cmd_zoom },
+ };
+ 
+ static int handler_compare(const void *_a, const void *_b) {
+diff --git a/sway/commands/zoom.c b/sway/commands/zoom.c
+new file mode 100644
+index 0000000..b4873e5
+--- /dev/null
++++ b/sway/commands/zoom.c
+@@ -0,0 +1,151 @@
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include "sway/commands.h"
++#include "sway/config.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/seat.h"
++#include "sway/output.h"
++#include "sway/tree/node.h"
++#include "sway/tree/root.h"
++
++static struct sway_output *get_zoom_output(void) {
++	struct sway_node *node = config->handler_context.node;
++	struct sway_output *output = node != NULL ? node_get_output(node) : NULL;
++
++	if (output == NULL) {
++		struct sway_seat *seat = config->handler_context.seat;
++		if (seat == NULL) {
++			seat = input_manager_current_seat();
++		}
++		if (seat != NULL) {
++			struct sway_node *focus = seat_get_focus(seat);
++			if (focus != NULL) {
++				output = node_get_output(focus);
++			}
++		}
++	}
++
++	if (output == NULL && root->outputs->length > 0) {
++		output = root->outputs->items[0];
++	}
++	return output;
++}
++
++static bool parse_zoom_step(const char *value, float *step) {
++	char *end = NULL;
++	float parsed = strtof(value, &end);
++	if (end == value || *end != '\0' || !isfinite(parsed) || parsed <= 0.0f) {
++		return false;
++	}
++	*step = parsed;
++	return true;
++}
++
++static struct cmd_results *cmd_zoom_lens(int argc, char **argv) {
++	if (argc == 1 || (argc == 2 && strcasecmp(argv[1], "toggle") == 0)) {
++		magnifier.enabled = !magnifier.enabled;
++	} else if (argc == 2 && strcasecmp(argv[1], "on") == 0) {
++		magnifier.enabled = true;
++	} else if (argc == 2 && strcasecmp(argv[1], "off") == 0) {
++		magnifier.enabled = false;
++	} else if (argc == 2 && strcasecmp(argv[1], "reset") == 0) {
++		magnifier.zoom = 2.0f;
++		magnifier.radius = 140;
++	} else if (argc == 3 && strcasecmp(argv[1], "factor") == 0) {
++		char *end = NULL;
++		float value = strtof(argv[2], &end);
++		if (end == argv[2] || *end != '\0' || !isfinite(value) ||
++				value < 1.0f || value > 8.0f) {
++			return cmd_results_new(CMD_INVALID,
++				"Lens factor must be between 1.0 and 8.0");
++		}
++		magnifier.zoom = value;
++	} else if (argc == 3 && strcasecmp(argv[1], "radius") == 0) {
++		char *end = NULL;
++		long value = strtol(argv[2], &end, 10);
++		if (end == argv[2] || *end != '\0' || value < 32 || value > 1000) {
++			return cmd_results_new(CMD_INVALID,
++				"Lens radius must be between 32 and 1000");
++		}
++		magnifier.radius = (int)value;
++	} else {
++		return cmd_results_new(CMD_INVALID,
++			"Usage: zoom lens [on|off|toggle|reset|factor <1-8>|radius <32-1000>]");
++	}
++
++	magnifier_update();
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
++
++struct cmd_results *cmd_zoom(int argc, char **argv) {
++	struct cmd_results *error = checkarg(argc, "zoom", EXPECTED_AT_LEAST, 1);
++	if (error != NULL) {
++		return error;
++	}
++
++	if (config->reading) {
++		return cmd_results_new(CMD_DEFER, NULL);
++	}
++
++	if (strcasecmp(argv[0], "lens") == 0) {
++		return cmd_zoom_lens(argc, argv);
++	}
++
++	if (magnifier.enabled) {
++		magnifier.enabled = false;
++		magnifier_update();
++	}
++
++	struct sway_output *output = get_zoom_output();
++	if (output == NULL) {
++		return cmd_results_new(CMD_FAILURE, "No output is available to zoom");
++	}
++
++	float zoom = output->zoom;
++
++	if (strcasecmp(argv[0], "reset") == 0) {
++		if (argc != 1) {
++			return cmd_results_new(CMD_INVALID, "Usage: zoom reset");
++		}
++		zoom = 1.0f;
++	} else if (strcasecmp(argv[0], "in") == 0 || strcasecmp(argv[0], "out") == 0) {
++		if (argc > 2) {
++			return cmd_results_new(CMD_INVALID,
++				"Usage: zoom in|out [step]");
++		}
++		float step = 0.25f;
++		if (argc == 2 && !parse_zoom_step(argv[1], &step)) {
++			return cmd_results_new(CMD_INVALID,
++				"Invalid zoom step '%s'", argv[1]);
++		}
++		if (strcasecmp(argv[0], "in") == 0) {
++			zoom += step;
++		} else {
++			zoom -= step;
++		}
++	} else {
++		if (argc != 1) {
++			return cmd_results_new(CMD_INVALID,
++				"Usage: zoom <factor>|in|out|reset");
++		}
++		char *end = NULL;
++		float parsed = strtof(argv[0], &end);
++		if (end == argv[0] || *end != '\0' || !isfinite(parsed)) {
++			return cmd_results_new(CMD_INVALID,
++				"Expected `zoom <factor>|in|out|reset`");
++		}
++		zoom = parsed;
++	}
++
++	if (zoom < 1.0f) {
++		zoom = 1.0f;
++	}
++	if (zoom > 8.0f) {
++		zoom = 8.0f;
++	}
++
++	output_set_zoom(output, zoom);
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
+diff --git a/sway/desktop/output.c b/sway/desktop/output.c
+index 12dc9cc..04e5301 100644
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -1,5 +1,7 @@
+ #include <assert.h>
++#include <math.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <strings.h>
+ #include <time.h>
+ #include <wayland-server-core.h>
+@@ -8,6 +10,7 @@
+ #include <wlr/render/swapchain.h>
+ #include <wlr/render/wlr_renderer.h>
+ #include <wlr/types/wlr_buffer.h>
++#include <wlr/types/wlr_cursor.h>
+ #include <wlr/types/wlr_alpha_modifier_v1.h>
+ #include <wlr/types/wlr_gamma_control_v1.h>
+ #include <wlr/types/wlr_output_layout.h>
+@@ -22,6 +25,7 @@
+ #include "log.h"
+ #include "sway/config.h"
+ #include "sway/desktop/transaction.h"
++#include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/seat.h"
+ #include "sway/ipc-server.h"
+@@ -192,6 +196,11 @@ static void send_frame_done_iterator(struct wlr_scene_buffer *buffer,
+ 
+ static enum wlr_scale_filter_mode get_scale_filter(struct sway_output *output,
+ 		struct wlr_scene_buffer *buffer) {
++	// Magnification looks better with smooth filtering.
++	if (output != NULL && output->zoom > 1.0f) {
++		return WLR_SCALE_FILTER_BILINEAR;
++	}
++
+ 	// if we are scaling down, we should always choose linear
+ 	if (buffer->dst_width > 0 && buffer->dst_height > 0 && (
+ 			buffer->dst_width < buffer->WLR_PRIVATE.buffer_width ||
+@@ -267,6 +276,77 @@ static bool output_can_tear(struct sway_output *output) {
+ 	return false;
+ }
+ 
++struct sway_magnifier magnifier = {
++	.enabled = false,
++	.zoom = 2.0f,
++	.radius = 140,
++};
++
++void magnifier_update(void) {
++	for (int i = 0; i < root->outputs->length; ++i) {
++		struct sway_output *output = root->outputs->items[i];
++		if (magnifier.enabled && output->zoom > 1.0f) {
++			output_set_zoom(output, 1.0f);
++		}
++		output->lens_active = false;
++		output->lens_last_src = (struct wlr_box){0};
++		output->lens_last_x = 0.0;
++		output->lens_last_y = 0.0;
++		if (output->scene_output != NULL) {
++			wlr_scene_output_damage_whole(output->scene_output);
++		}
++	}
++}
++
++void output_set_zoom(struct sway_output *output, float zoom) {
++	if (output == NULL || output->wlr_output == NULL) {
++		return;
++	}
++	if (!isfinite(zoom) || zoom < 1.0f) {
++		zoom = 1.0f;
++	}
++	if (zoom > 8.0f) {
++		zoom = 8.0f;
++	}
++
++	bool was_zoomed = output->zoom > 1.0f;
++	bool zoomed = zoom > 1.0f;
++	output->zoom = zoom;
++
++	if (zoomed && !was_zoomed) {
++		int width, height;
++		wlr_output_effective_resolution(output->wlr_output, &width, &height);
++		double focus_x = output->lx + width / 2.0;
++		double focus_y = output->ly + height / 2.0;
++
++		struct sway_seat *seat = input_manager_current_seat();
++		if (seat != NULL && seat->cursor != NULL && seat->cursor->cursor != NULL) {
++			double cx = seat->cursor->cursor->x;
++			double cy = seat->cursor->cursor->y;
++			if (cx >= output->lx && cx < output->lx + width &&
++					cy >= output->ly && cy < output->ly + height) {
++				focus_x = cx;
++				focus_y = cy;
++			}
++		}
++		output->zoom_x = focus_x;
++		output->zoom_y = focus_y;
++	}
++
++	if (zoomed && !output->zoom_cursor_locked) {
++		wlr_output_lock_software_cursors(output->wlr_output, true);
++		output->zoom_cursor_locked = true;
++	} else if (!zoomed && output->zoom_cursor_locked) {
++		wlr_output_lock_software_cursors(output->wlr_output, false);
++		output->zoom_cursor_locked = false;
++	}
++
++	output->zoom_last_src = (struct wlr_box){0};
++	if (output->scene_output != NULL && (zoomed || was_zoomed)) {
++		wlr_scene_output_damage_whole(output->scene_output);
++	}
++}
++
+ static int output_repaint_timer_handler(void *data) {
+ 	struct sway_output *output = data;
+ 
+@@ -282,6 +362,134 @@ static int output_repaint_timer_handler(void *data) {
+ 	};
+ 
+ 	struct wlr_scene_output *scene_output = output->scene_output;
++
++	bool lens_here = false;
++	struct wlr_box lens_src = {0};
++	double lens_x = 0.0, lens_y = 0.0;
++	if (magnifier.enabled && output->zoom <= 1.0f) {
++		int width, height;
++		wlr_output_effective_resolution(output->wlr_output, &width, &height);
++
++		struct sway_seat *seat = input_manager_current_seat();
++		if (seat != NULL && seat->cursor != NULL && seat->cursor->cursor != NULL) {
++			double cx = seat->cursor->cursor->x;
++			double cy = seat->cursor->cursor->y;
++			if (cx >= output->lx && cx < output->lx + width &&
++					cy >= output->ly && cy < output->ly + height) {
++				lens_here = true;
++				lens_x = cx;
++				lens_y = cy;
++
++				int src_size = (int)lround((2.0 * magnifier.radius) / magnifier.zoom);
++				if (src_size < 1) {
++					src_size = 1;
++				}
++
++				// Keep the pointer at the center of the lens even near an
++				// output edge. The source rectangle can extend past the output;
++				// the part outside is drawn black.
++				int src_x = (int)lround(cx - src_size / 2.0);
++				int src_y = (int)lround(cy - src_size / 2.0);
++
++				lens_src = (struct wlr_box){
++					.x = src_x,
++					.y = src_y,
++					.width = src_size,
++					.height = src_size,
++				};
++				opts.lens_src = lens_src;
++				opts.lens_x = lens_x;
++				opts.lens_y = lens_y;
++				opts.lens_radius = magnifier.radius;
++			}
++		}
++	}
++
++	if (lens_here != output->lens_active ||
++			(lens_here && (memcmp(&lens_src, &output->lens_last_src, sizeof(lens_src)) != 0 ||
++				lens_x != output->lens_last_x || lens_y != output->lens_last_y))) {
++		output->lens_active = lens_here;
++		output->lens_last_src = lens_src;
++		output->lens_last_x = lens_x;
++		output->lens_last_y = lens_y;
++		wlr_scene_output_damage_whole(scene_output);
++	}
++
++	if (output->zoom > 1.0f) {
++		int width, height;
++		wlr_output_effective_resolution(output->wlr_output, &width, &height);
++
++		struct sway_seat *seat = input_manager_current_seat();
++		if (seat != NULL && seat->cursor != NULL && seat->cursor->cursor != NULL) {
++			double cx = seat->cursor->cursor->x;
++			double cy = seat->cursor->cursor->y;
++			if (cx >= output->lx && cx < output->lx + width &&
++					cy >= output->ly && cy < output->ly + height) {
++				output->zoom_x = cx;
++				output->zoom_y = cy;
++			}
++		}
++
++		int src_width = (int)lroundf(width / output->zoom);
++		int src_height = (int)lroundf(height / output->zoom);
++		if (src_width < 1) {
++			src_width = 1;
++		}
++		if (src_height < 1) {
++			src_height = 1;
++		}
++		if (src_width > width) {
++			src_width = width;
++		}
++		if (src_height > height) {
++			src_height = height;
++		}
++
++		double focus_x = output->zoom_x;
++		double focus_y = output->zoom_y;
++		if (focus_x < output->lx + src_width / 2.0) {
++			focus_x = output->lx + src_width / 2.0;
++		}
++		if (focus_x > output->lx + width - src_width / 2.0) {
++			focus_x = output->lx + width - src_width / 2.0;
++		}
++		if (focus_y < output->ly + src_height / 2.0) {
++			focus_y = output->ly + src_height / 2.0;
++		}
++		if (focus_y > output->ly + height - src_height / 2.0) {
++			focus_y = output->ly + height - src_height / 2.0;
++		}
++
++		int src_x = (int)lround(focus_x - src_width / 2.0);
++		int src_y = (int)lround(focus_y - src_height / 2.0);
++		if (src_x < output->lx) {
++			src_x = output->lx;
++		}
++		if (src_x > output->lx + width - src_width) {
++			src_x = output->lx + width - src_width;
++		}
++		if (src_y < output->ly) {
++			src_y = output->ly;
++		}
++		if (src_y > output->ly + height - src_height) {
++			src_y = output->ly + height - src_height;
++		}
++
++		struct wlr_box src = {
++			.x = src_x,
++			.y = src_y,
++			.width = src_width,
++			.height = src_height,
++		};
++		if (memcmp(&src, &output->zoom_last_src, sizeof(src)) != 0) {
++			output->zoom_last_src = src;
++			wlr_scene_output_damage_whole(scene_output);
++		}
++		opts.zoom_src = src;
++	} else if (output->zoom_last_src.width != 0) {
++		output->zoom_last_src = (struct wlr_box){0};
++	}
++
+ 	if (!wlr_scene_output_needs_frame(scene_output)) {
+ 		return 0;
+ 	}
+@@ -430,6 +638,11 @@ void force_modeset(void) {
+ 
+ static void begin_destroy(struct sway_output *output) {
+ 
++	if (output->zoom_cursor_locked) {
++		wlr_output_lock_software_cursors(output->wlr_output, false);
++		output->zoom_cursor_locked = false;
++	}
++
+ 	wl_list_remove(&output->layout_destroy.link);
+ 	wl_list_remove(&output->destroy.link);
+ 	wl_list_remove(&output->present.link);
+diff --git a/sway/meson.build b/sway/meson.build
+index cb03a4d..ac13032 100644
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -124,6 +124,7 @@ sway_sources = files(
+ 	'commands/workspace_layout.c',
+ 	'commands/ws_auto_back_and_forth.c',
+ 	'commands/xwayland.c',
++	'commands/zoom.c',
+ 
+ 	'commands/bar/bind.c',
+ 	'commands/bar/binding_mode_indicator.c',
+diff --git a/sway/sway.5.scd b/sway/sway.5.scd
+index 952d243..5d9c741 100644
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -924,6 +924,22 @@ The default colors are:
+ 	state. Using _allow_ or _deny_ controls the window's ability to set itself
+ 	as urgent. By default, windows are allowed to set their own urgency.
+ 
++*zoom* lens [on|off|toggle|reset|factor <1-8>|radius <32-1000>]
++	Shows or hides a round magnifying lens around the mouse pointer. The lens
++	follows the pointer across outputs and shows live content. _factor_ sets
++	the magnification (default 2.0) and _radius_ sets the lens radius in
++	logical pixels (default 140). _reset_ returns both to their defaults.
++	Enabling the lens turns off full-screen zoom; a full-screen zoom command
++	turns off the lens.
++
++*zoom* <factor>|in|out|reset [step]
++	Magnifies the focused output in real time around the mouse pointer.
++	_factor_ sets an absolute zoom factor between 1.0 and 8.0. _in_ and _out_
++	change the zoom by _step_ (default 0.25). _reset_ returns to 1.0. The pointer
++	stays visible and moves the magnified view as it moves. When the pointer
++	leaves the output, the view keeps its last position. Use this command in a
++	key binding or with *swaymsg*(1); it cannot be used in the config file.
++
+ *workspace* [--no-auto-back-and-forth] [number] <[num:]name>
+ 	Switches to the specified workspace. The _num:_ portion of the name is
+ 	optional and will be used for ordering. If _num:_ is not given and
+diff --git a/sway/tree/output.c b/sway/tree/output.c
+index c401d0f..c1958e2 100644
+--- a/sway/tree/output.c
++++ b/sway/tree/output.c
+@@ -137,6 +137,7 @@ struct sway_output *output_create(struct wlr_output *wlr_output) {
+ 	wlr_output->data = output;
+ 	output->detected_subpixel = wlr_output->subpixel;
+ 	output->scale_filter = SCALE_FILTER_NEAREST;
++	output->zoom = 1.0f;
+ 
+ 	wl_list_insert(&root->all_outputs, &output->link);
+ 
+@@ -293,6 +294,15 @@ void output_disable(struct sway_output *output) {
+ 	list_del(root->outputs, index);
+ 	output->enabled = false;
+ 
++	if (output->zoom_cursor_locked) {
++		wlr_output_lock_software_cursors(output->wlr_output, false);
++		output->zoom_cursor_locked = false;
++	}
++	output->zoom = 1.0f;
++	output->zoom_last_src = (struct wlr_box){0};
++	output->lens_active = false;
++	output->lens_last_src = (struct wlr_box){0};
++
+ 	destroy_layers(output);
+ 	output_evacuate(output);
+ 	sway_ext_workspace_output_disable(output);

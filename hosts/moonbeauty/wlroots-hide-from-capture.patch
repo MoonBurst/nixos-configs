@@ -1,5 +1,5 @@
 diff --git a/include/wlr/types/wlr_output.h b/include/wlr/types/wlr_output.h
-index 4485b36..b49f08a 100644
+index aeb1598..bb85f3f 100644
 --- a/include/wlr/types/wlr_output.h
 +++ b/include/wlr/types/wlr_output.h
 @@ -250,6 +250,13 @@ struct wlr_output {
@@ -17,7 +17,7 @@ index 4485b36..b49f08a 100644
  	struct wlr_output_cursor *hardware_cursor;
  	struct wlr_swapchain *cursor_swapchain;
 diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
-index 6c627b1..7742cdd 100644
+index eceb06d..448e664 100644
 --- a/include/wlr/types/wlr_scene.h
 +++ b/include/wlr/types/wlr_scene.h
 @@ -66,6 +66,10 @@ struct wlr_scene_node {
@@ -31,7 +31,7 @@ index 6c627b1..7742cdd 100644
  	int x, y; // relative to parent
  
  	struct {
-@@ -300,6 +304,12 @@ void wlr_scene_node_destroy(struct wlr_scene_node *node);
+@@ -303,6 +307,12 @@ void wlr_scene_node_destroy(struct wlr_scene_node *node);
   * implicitly disabled as well.
   */
  void wlr_scene_node_set_enabled(struct wlr_scene_node *node, bool enabled);
@@ -44,7 +44,7 @@ index 6c627b1..7742cdd 100644
  /**
   * Set the position of the node relative to its parent.
   */
-@@ -610,6 +620,20 @@ struct wlr_scene_output_state_options {
+@@ -636,6 +646,20 @@ struct wlr_scene_output_state_options {
  	 * wlr_output_state or output size if not specified.
  	 */
  	struct wlr_swapchain *swapchain;
@@ -104,10 +104,10 @@ index 7d4b892..d1363e3 100644
  	wlr_output_state_finish(&state);
  
 diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
-index 7bc8b76..9233529 100644
+index 112aab3..220f715 100644
 --- a/types/scene/wlr_scene.c
 +++ b/types/scene/wlr_scene.c
-@@ -218,8 +218,9 @@ typedef bool (*scene_node_box_iterator_func_t)(struct wlr_scene_node *node,
+@@ -219,8 +219,9 @@ typedef bool (*scene_node_box_iterator_func_t)(struct wlr_scene_node *node,
  	int sx, int sy, void *data);
  
  static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box,
@@ -119,7 +119,7 @@ index 7bc8b76..9233529 100644
  		return false;
  	}
  
-@@ -228,7 +229,8 @@ static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box
+@@ -229,7 +230,8 @@ static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box
  		struct wlr_scene_tree *scene_tree = wlr_scene_tree_from_node(node);
  		struct wlr_scene_node *child;
  		wl_list_for_each_reverse(child, &scene_tree->children, link) {
@@ -129,7 +129,7 @@ index 7bc8b76..9233529 100644
  				return true;
  			}
  		}
-@@ -249,11 +251,12 @@ static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box
+@@ -250,11 +252,12 @@ static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box
  }
  
  static bool scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box,
@@ -144,7 +144,7 @@ index 7bc8b76..9233529 100644
  }
  
  static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
-@@ -669,7 +672,7 @@ static void scene_update_region(struct wlr_scene *scene,
+@@ -730,7 +733,7 @@ static void scene_update_region(struct wlr_scene *scene,
  	};
  
  	// update node visibility and output enter/leave events
@@ -153,7 +153,7 @@ index 7bc8b76..9233529 100644
  
  	pixman_region32_fini(&visible);
  }
-@@ -1250,6 +1253,10 @@ void wlr_scene_node_set_enabled(struct wlr_scene_node *node, bool enabled) {
+@@ -1311,6 +1314,10 @@ void wlr_scene_node_set_enabled(struct wlr_scene_node *node, bool enabled) {
  	scene_node_update(node, &visible);
  }
  
@@ -164,7 +164,7 @@ index 7bc8b76..9233529 100644
  void wlr_scene_node_set_position(struct wlr_scene_node *node, int x, int y) {
  	if (node->x == x && node->y == y) {
  		return;
-@@ -1424,7 +1431,7 @@ struct wlr_scene_node *wlr_scene_node_at(struct wlr_scene_node *node,
+@@ -1485,7 +1492,7 @@ struct wlr_scene_node *wlr_scene_node_at(struct wlr_scene_node *node,
  		.ly = ly
  	};
  
@@ -173,7 +173,7 @@ index 7bc8b76..9233529 100644
  		if (nx) {
  			*nx = data.rx;
  		}
-@@ -1441,6 +1448,9 @@ struct render_list_entry {
+@@ -1502,6 +1509,9 @@ struct render_list_entry {
  	struct wlr_scene_node *node;
  	bool highlight_transparent_region;
  	int x, y;
@@ -183,7 +183,7 @@ index 7bc8b76..9233529 100644
  };
  
  static float get_luminance_multiplier(const struct wlr_color_luminances *src_lum,
-@@ -1453,7 +1463,11 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
+@@ -1514,7 +1524,11 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
  
  	pixman_region32_t render_region;
  	pixman_region32_init(&render_region);
@@ -196,7 +196,7 @@ index 7bc8b76..9233529 100644
  	pixman_region32_translate(&render_region, -data->logical.x, -data->logical.y);
  	logical_to_buffer_coords(&render_region, data, true);
  	pixman_region32_intersect(&render_region, &render_region, &data->damage);
-@@ -1915,8 +1929,23 @@ struct render_list_constructor_data {
+@@ -1981,8 +1995,23 @@ struct render_list_constructor_data {
  	bool calculate_visibility;
  	bool highlight_transparent_region;
  	bool fractional_scale;
@@ -220,7 +220,7 @@ index 7bc8b76..9233529 100644
  static bool scene_buffer_is_black_opaque(struct wlr_scene_buffer *scene_buffer) {
  	return scene_buffer->is_single_pixel_buffer &&
  		scene_buffer->single_pixel_buffer_color[0] == 0 &&
-@@ -1938,7 +1967,8 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
+@@ -2004,7 +2033,8 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
  	// black rect, we can ignore rendering everything under the rect, and
  	// unless fractional scale is used even the rect itself (to avoid running
  	// into issues regarding damage region expansion).
@@ -230,7 +230,7 @@ index 7bc8b76..9233529 100644
  			(!data->fractional_scale || data->render_list->size == 0)) {
  		struct wlr_scene_rect *rect = wlr_scene_rect_from_node(node);
  		float *black = (float[4]){ 0.f, 0.f, 0.f, 1.f };
-@@ -1949,7 +1979,8 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
+@@ -2015,7 +2045,8 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
  	}
  
  	// Apply the same special-case to black opaque single-pixel buffers
@@ -240,7 +240,7 @@ index 7bc8b76..9233529 100644
  			(!data->fractional_scale || data->render_list->size == 0)) {
  		struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_from_node(node);
  
-@@ -1958,20 +1989,38 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
+@@ -2024,20 +2055,38 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
  		}
  	}
  
@@ -289,7 +289,7 @@ index 7bc8b76..9233529 100644
  		return false;
  	}
  
-@@ -1981,6 +2030,12 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
+@@ -2047,6 +2096,12 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
  		.y = ly,
  		.highlight_transparent_region = data->highlight_transparent_region,
  	};
@@ -302,9 +302,9 @@ index 7bc8b76..9233529 100644
  
  	return false;
  }
-@@ -2378,17 +2433,28 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
- 	render_data.logical.width = render_data.trans_width / render_data.scale;
- 	render_data.logical.height = render_data.trans_height / render_data.scale;
+@@ -2469,17 +2524,28 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 		scene_output_damage_whole(scene_output);
+ 	}
  
 +	scene_output_clear_capture_visible(scene_output);
 +
@@ -332,19 +332,19 @@ index 7bc8b76..9233529 100644
  	array_realloc(list_con.render_list, list_con.render_list->size);
  
  	struct render_list_entry *list_data = list_con.render_list->data;
-@@ -2443,8 +2509,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+@@ -2534,8 +2600,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
  	// - There are no color transforms that need to be applied
  	// - Damage highlight debugging is not enabled
  	enum scene_direct_scanout_result scanout_result = SCANOUT_INELIGIBLE;
--	if (options->color_transform == NULL && !render_gamma_lut && list_len == 1
+-	if (!zoomed && options->color_transform == NULL && !render_gamma_lut && list_len == 1
 -			&& debug_damage != WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
-+	if (!options->for_capture && options->color_transform == NULL &&
++	if (!zoomed && !options->for_capture && options->color_transform == NULL &&
 +			!render_gamma_lut && list_len == 1 &&
 +			debug_damage != WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
  		scanout_result = scene_entry_try_direct_scanout(&list_data[0], state, &render_data);
  	}
  
-@@ -2475,12 +2542,18 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+@@ -2566,12 +2633,18 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
  			timespec_sub(&duration, &end_time, &start_time);
  			timer->pre_render_duration = timespec_to_nsec(&duration);
  		}
@@ -363,7 +363,7 @@ index 7bc8b76..9233529 100644
  			return false;
  		}
  
-@@ -2489,6 +2562,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+@@ -2580,6 +2653,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
  
  	struct wlr_buffer *buffer = wlr_swapchain_acquire(swapchain);
  	if (buffer == NULL) {
@@ -373,7 +373,7 @@ index 7bc8b76..9233529 100644
  		return false;
  	}
  
-@@ -2512,6 +2588,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+@@ -2603,6 +2679,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
  		if (!scene_output_combine_color_transforms(scene_output, options->color_transform,
  				output_description, render_gamma_lut)) {
  			wlr_buffer_unlock(buffer);
@@ -383,7 +383,7 @@ index 7bc8b76..9233529 100644
  			return false;
  		}
  	}
-@@ -2526,6 +2605,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+@@ -2617,6 +2696,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
  	});
  	if (render_pass == NULL) {
  		wlr_buffer_unlock(buffer);
@@ -393,9 +393,9 @@ index 7bc8b76..9233529 100644
  		return false;
  	}
  
-@@ -2535,6 +2617,11 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
- 	wlr_damage_ring_rotate_buffer(&scene_output->damage_ring, buffer,
- 		&render_data.damage);
+@@ -2671,6 +2753,11 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 		lens_regions = true;
+ 	}
  
 +	if (options->for_capture) {
 +		pixman_region32_union_rect(&render_data.damage, &render_data.damage,
@@ -405,7 +405,7 @@ index 7bc8b76..9233529 100644
  	pixman_region32_t background;
  	pixman_region32_init(&background);
  	pixman_region32_copy(&background, &render_data.damage);
-@@ -2554,7 +2641,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+@@ -2690,7 +2777,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
  			pixman_region32_t opaque;
  			pixman_region32_init(&opaque);
  			scene_node_opaque_region(entry->node, entry->x, entry->y, &opaque);
@@ -414,23 +414,30 @@ index 7bc8b76..9233529 100644
 +				&entry->visible : &entry->node->visible;
 +			pixman_region32_intersect(&opaque, &opaque, entry_visible);
  
- 			pixman_region32_translate(&opaque, -scene_output->x, -scene_output->y);
+ 			pixman_region32_translate(&opaque, -render_data.logical.x, -render_data.logical.y);
  			logical_to_buffer_coords(&opaque, &render_data, false);
-@@ -2616,7 +2705,12 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
- 		}
+@@ -2770,14 +2859,18 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 		pixman_region32_fini(&lens_ring);
  	}
  
--	wlr_output_add_software_cursors_to_render_pass(output, render_pass, &render_data.damage);
 +	struct wlr_output *cursor_output = output;
 +	if (options->for_capture && options->cursor_output != NULL) {
 +		cursor_output = options->cursor_output;
 +	}
-+	wlr_output_add_software_cursors_to_render_pass(cursor_output, render_pass,
-+		&render_data.damage);
+ 	if (zoomed) {
+-		wlr_output_add_software_cursors_to_render_pass_zoomed(output, render_pass,
++		wlr_output_add_software_cursors_to_render_pass_zoomed(cursor_output, render_pass,
+ 			&render_data.damage,
+ 			render_data.logical.x - scene_output->x,
+ 			render_data.logical.y - scene_output->y,
+ 			render_data.zoom_x, render_data.zoom_y);
+ 	} else {
+-		wlr_output_add_software_cursors_to_render_pass(output, render_pass,
++		wlr_output_add_software_cursors_to_render_pass(cursor_output, render_pass,
+ 			&render_data.damage);
+ 	}
  	pixman_region32_fini(&render_data.damage);
- 
- 	if (!wlr_render_pass_submit(render_pass)) {
-@@ -2625,9 +2719,16 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+@@ -2788,9 +2881,16 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
  		// if we failed to render the buffer, it will have undefined contents
  		// Trash the damage ring
  		wlr_damage_ring_add_whole(&scene_output->damage_ring);
